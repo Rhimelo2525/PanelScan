@@ -15,6 +15,7 @@ export const notificationTypeLabels: Record<NotificationType, string> = {
 
 const eventIcons: Record<string, LucideIcon> = {
   LOW_STOCK: Boxes,
+  CRITICAL_STOCK: TriangleAlert,
   OUT_OF_STOCK: Boxes,
   PRODUCT_BACK_IN_STOCK: Boxes,
   BACKUP_SYNC_FAILED: TriangleAlert,
@@ -45,10 +46,10 @@ export function notificationIcon(notification: AppNotification): LucideIcon {
   return typeIcons[notification.type] ?? Bell
 }
 
-/** System problems get the critical tone so they stand out in the list. */
+/** System problems and critical stock alerts get the critical tone so they stand out in the list. */
 export function isAlertNotification(notification: AppNotification): boolean {
   const event = notification.metadata?.event ?? ""
-  return event.endsWith("_API_ERROR") || event === "BACKUP_SYNC_FAILED" || event === "OUT_OF_STOCK"
+  return event.endsWith("_API_ERROR") || event === "BACKUP_SYNC_FAILED" || event === "OUT_OF_STOCK" || event === "CRITICAL_STOCK"
 }
 
 /** Where clicking a notification takes each role, from the record pointers in its metadata. Null = nowhere more specific to go. */

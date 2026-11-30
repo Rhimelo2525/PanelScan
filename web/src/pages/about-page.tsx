@@ -13,8 +13,8 @@ export function AboutPage() {
       <section className="border-b border-border bg-secondary/35 py-14 sm:py-20">
         <Container>
           <p className="section-eyebrow">Disenyo Interior Solution</p>
-          <h1 className="type-display mt-5 max-w-3xl">PVC panelling, supplied and fitted.</h1>
-          <p className="type-lead mt-6 max-w-2xl">Disenyo Interior Solution supplies PVC wall and ceiling panels and installs them for homes and businesses. PanelScan brings the range, ordering, and service coordination together in one place.</p>
+          <h1 className="type-display mt-5 max-w-3xl">WPC & PVC panelling, supplied and fitted.</h1>
+          <p className="type-lead mt-6 max-w-2xl">Disenyo Interior Solution supplies WPC wall and PVC ceiling panels and installs them for homes and businesses. PanelScan brings the range, ordering, and service coordination together in one place.</p>
         </Container>
       </section>
 
@@ -24,7 +24,7 @@ export function AboutPage() {
             <section aria-labelledby="what-we-do">
               <h2 id="what-we-do" className="type-h2">What we do</h2>
               <div className="mt-6 space-y-6 text-base leading-7 text-muted-foreground">
-                <p>Disenyo Interior Solution supplies and installs PVC wall panels and PVC ceiling panels for interior finishing work. Panels are fixed over existing walls and ceilings, which keeps installation quick and avoids the mess of wet trades.</p>
+                <p>Disenyo Interior Solution supplies and installs WPC wall panels and PVC ceiling panels for interior finishing work. Panels are fixed over existing walls and ceilings, which keeps installation quick and avoids the mess of wet trades.</p>
                 <p>PanelScan is the platform we use to run that service online: customers browse the current range with live stock, order and pay through a hosted PayMongo checkout, request installation, and message the team. Behind it, the same records drive our own inventory, sales, and service operations.</p>
               </div>
             </section>
@@ -32,7 +32,7 @@ export function AboutPage() {
             <section aria-labelledby="mission">
               <h2 id="mission" className="type-h2">Mission</h2>
               <div className="mt-6 text-base leading-7 text-muted-foreground">
-                <p>To provide quality and stylish interior finishing solutions that help customers improve their spaces through reliable PVC wall and ceiling panels, professional service, and convenient ordering.</p>
+                <p>To provide quality and stylish interior finishing solutions that help customers improve their spaces through reliable WPC wall and PVC ceiling panels, professional service, and convenient ordering.</p>
               </div>
             </section>
 
@@ -76,7 +76,7 @@ export function AboutPage() {
             <section aria-labelledby="background">
               <h2 id="background" className="type-h2">Business background</h2>
               <div className="mt-6 space-y-6 text-base leading-7 text-muted-foreground">
-                <p>iDISENYO Interior Solutions provides PVC wall panels and PVC ceiling panels for interior finishing applications. The business helps customers improve residential and commercial spaces through the supply of interior panel products and installation services.</p>
+                <p>iDISENYO Interior Solutions provides WPC wall panels and PVC ceiling panels for interior finishing applications. The business helps customers improve residential and commercial spaces through the supply of interior panel products and installation services.</p>
                 <p>To make the customer experience more convenient, the business uses PanelScan as its digital platform for browsing available products, checking product information, placing orders, and requesting installation services.</p>
               </div>
             </section>
@@ -134,13 +134,13 @@ export function AboutPage() {
                 <img src="/images/app-download-qr.svg" alt="QR code to download the PanelScan Android app" width={176} height={176} className="size-44 rounded-xl border border-border bg-white p-2" />
               </div>
               <Button className="mt-5 w-full" asChild>
-                <a href="/app" download="PanelScan-v2.0.apk"><Download data-icon="inline-start" aria-hidden="true" />Download for Android</a>
+                <a href="/app" download="PanelScan-v2.1.apk"><Download data-icon="inline-start" aria-hidden="true" />Download for Android</a>
               </Button>
             </section>
 
             <section className="walnut-band rounded-lg border border-border bg-primary p-6 text-primary-foreground" aria-labelledby="start">
               <h2 id="start" className="text-xl font-medium tracking-[-0.03em]">Browse the range</h2>
-              <p className="mt-3 text-sm leading-6 text-primary-foreground/70">PVC wall and ceiling panels, with current sizes and availability.</p>
+              <p className="mt-3 text-sm leading-6 text-primary-foreground/70">WPC wall and PVC ceiling panels, with current sizes and availability.</p>
               <Button variant="secondary" className="mt-5 w-full" asChild><Link to="/products">View panels</Link></Button>
             </section>
           </aside>

@@ -60,7 +60,7 @@ class MeasurementViewModel : ViewModel() {
     }
 
     fun setWastePercent(percent: Int) {
-        _uiState.update { it.copy(wastePercent = percent.coerceIn(0, 30)) }
+        _uiState.update { it.copy(wastePercent = 10) }
     }
 
     fun setPreselectedPanel(panelId: String?) {

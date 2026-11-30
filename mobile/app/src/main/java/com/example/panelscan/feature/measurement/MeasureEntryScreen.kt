@@ -52,7 +52,6 @@ import com.example.panelscan.core.ui.ScreenScaffold
 import com.example.panelscan.core.ui.SecondaryButton
 import com.example.panelscan.core.ui.SegmentedControl
 import com.example.panelscan.core.ui.StatusBadge
-import com.example.panelscan.core.ui.formatMeters
 import com.example.panelscan.core.ui.label
 
 /**
@@ -211,12 +210,7 @@ fun MeasureEntryScreen(
                         }
                     }
                 )
-                if (uiState.hasUsableMeasurement) {
-                    SecondaryButton(
-                        text = "Continue with ${formatMeters(uiState.widthMeters)} × ${formatMeters(uiState.heightMeters)} m estimate",
-                        onClick = onEnterManually
-                    )
-                } else if (arReadiness.isBlocking) {
+                if (arReadiness.isBlocking) {
                     SecondaryButton(text = "Enter dimensions manually", onClick = onEnterManually)
                 } else if (!cameraGranted && permissionRequested) {
                     SecondaryButton(

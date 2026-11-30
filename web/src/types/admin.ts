@@ -183,7 +183,14 @@ export interface InventoryReportRow {
 }
 
 export interface InventoryReport {
-  summary: { totalItems: number; lowStockCount: number; totalInventoryValue?: number }
+  summary: {
+    totalItems: number
+    lowStockCount: number
+    inStockCount?: number
+    lowStockTierCount?: number
+    criticalStockCount?: number
+    totalInventoryValue?: number
+  }
   inventory: InventoryReportRow[]
   pagination: Pagination
 }
@@ -200,7 +207,9 @@ export interface InventoryRecord {
   lastRestockedAt: string | null
   createdAt: string
   updatedAt: string
-  product: { id: string; name: string; sku: string; slug: string }
+  isBestSeller?: boolean
+  quantitySold?: number
+  product: { id: string; name: string; sku: string; slug: string; isBestSeller?: boolean; quantitySold?: number }
 }
 
 // ----------------------------------------------------------------- projects

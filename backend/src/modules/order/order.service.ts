@@ -5,6 +5,7 @@ import { createNotification } from '../notifications/notification.service';
 import { notifyStaff, notifyStockLevelChanges } from '../notifications/notification.triggers';
 import type { StockChange } from '../notifications/notification.triggers';
 import { AppError } from '../../utils/AppError';
+import { computeAutoRestock } from '../inventory/inventory.constants';
 import type { CreateOrderInput } from './order.validation';
 import { mirrorOrderToBackup } from './order-backup';
 import { orderInclude } from './order.types';
@@ -148,7 +149,7 @@ export class OrderService {
           throw new AppError('The selected product is no longer available and cannot be ordered.', 400);
         }
 
-        const available = product.inventory ? product.inventory.quantity - product.inventory.reservedQty : 0;
+        const available = product.inventory ? Math.max(0, product.inventory.quantity) : 0;
         if (input.directItem.quantity > available) {
           throw new AppError('The selected product has limited availability. Please update your quantity before checkout.', 400);
         }
@@ -198,7 +199,7 @@ export class OrderService {
             throw new AppError(`"${product.name}" is no longer available and cannot be ordered.`, 400);
           }
 
-          const available = product.inventory ? product.inventory.quantity - product.inventory.reservedQty : 0;
+          const available = product.inventory ? Math.max(0, product.inventory.quantity) : 0;
           if (cartItem.quantity > available) {
             throw new AppError('Some items in your cart have limited availability. Please update your quantity before checkout.', 400);
           }
@@ -255,11 +256,22 @@ export class OrderService {
       });
 
       for (const item of inventoryDecrements) {
-        const updated = await tx.inventory.update({
-          where: { productId: item.productId },
-          data: { quantity: { decrement: item.quantity } },
+        const current = await tx.inventory.findUniqueOrThrow({ where: { productId: item.productId } });
+        const afterOrderQty = Math.max(0, current.quantity - item.quantity);
+        const auto = computeAutoRestock({
+          quantity: afterOrderQty,
+          reservedQty: current.reservedQty,
+          reorderLevel: current.reorderLevel,
         });
-        stockChanges.push({ productId: item.productId, previousQuantity: updated.quantity + item.quantity });
+        await tx.inventory.update({
+          where: { productId: item.productId },
+          data: {
+            quantity: auto.quantity,
+            reservedQty: auto.reservedQty,
+            lastRestockedAt: auto.restocked ? new Date() : undefined,
+          },
+        });
+        stockChanges.push({ productId: item.productId, previousQuantity: current.quantity });
       }
 
       if (cartIdForDeletion && cartItemIdsToDelete.length > 0) {

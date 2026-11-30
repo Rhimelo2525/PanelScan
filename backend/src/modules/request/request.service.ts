@@ -6,7 +6,7 @@ import type { NotificationDbClient } from '../notifications/notification.types';
 import { notifyStockLevelChange } from '../notifications/notification.triggers';
 import type { StockChange } from '../notifications/notification.triggers';
 import { AppError } from '../../utils/AppError';
-import { DEFAULT_REORDER_LEVEL } from '../inventory/inventory.constants';
+import { DEFAULT_REORDER_LEVEL, computeAutoRestock } from '../inventory/inventory.constants';
 import { containsText, searchWords } from '../../utils/searchWhere';
 import { slugify } from '../../utils/slugify';
 import { STOCK_QUANTITY_MAX, STOCK_QUANTITY_MESSAGE } from '../inventory/inventory.validation';
@@ -231,7 +231,7 @@ export class RequestService {
         const stockProductId = payload.action === 'ADJUST_STOCK' ? payload.productId : payload.action === 'ADD_INVENTORY' ? payload.productData?.productId : undefined;
         if (stockProductId) {
           const before = await tx.inventory.findUnique({ where: { productId: stockProductId }, select: { quantity: true } });
-          stockChange = { productId: stockProductId, previousQuantity: before?.quantity ?? 0 };
+          stockChange = { productId: stockProductId, previousQuantity: before?.quantity ?? null };
         }
         await this.applyApprovedChange(tx, payload);
       }
@@ -499,46 +499,68 @@ export class RequestService {
       if (!inventory) {
         throw new AppError('Inventory record not found for this product. Use Record Stock for initial physical stock.', 404);
       }
+
+      let baseQuantity = inventory.quantity;
+      let addedDirectly = false;
       if (payload.adjustData.targetQuantity !== undefined) {
-        const target = payload.adjustData.targetQuantity;
-        assertStockQuantity(target);
-        if (target < inventory.reservedQty) {
-          throw new AppError(`Cannot reduce stock below reserved quantity (${inventory.reservedQty}).`, 400);
-        }
-        await tx.inventory.update({
-          where: { productId },
-          data: {
-            quantity: target,
-            lastRestockedAt: target > inventory.quantity ? new Date() : undefined,
-          },
-        });
+        baseQuantity = Number(payload.adjustData.targetQuantity);
+        addedDirectly = baseQuantity > inventory.quantity;
       } else if (payload.adjustData.direction === 'add' && payload.adjustData.quantity !== undefined) {
-        await tx.inventory.update({
-          where: { productId },
-          data: { quantity: { increment: payload.adjustData.quantity }, lastRestockedAt: new Date() },
-        });
+        baseQuantity = inventory.quantity + Number(payload.adjustData.quantity);
+        addedDirectly = Number(payload.adjustData.quantity) > 0;
       } else if (payload.adjustData.direction === 'reduce' && payload.adjustData.quantity !== undefined) {
-        if (inventory.quantity - inventory.reservedQty < payload.adjustData.quantity) {
-          throw new AppError('Cannot reduce stock below reserved quantity.', 400);
-        }
-        await tx.inventory.update({
-          where: { productId },
-          data: { quantity: { decrement: payload.adjustData.quantity } },
-        });
+        baseQuantity = Math.max(0, inventory.quantity - Number(payload.adjustData.quantity));
       }
+
+      const nextReorderLevel =
+        payload.adjustData.reorderLevel !== undefined ? Number(payload.adjustData.reorderLevel) : inventory.reorderLevel;
+      const nextReservedQty =
+        payload.adjustData.reservedQty !== undefined ? Number(payload.adjustData.reservedQty) : inventory.reservedQty;
+
+      assertStockQuantity(baseQuantity, nextReorderLevel, nextReservedQty);
+
+      const auto = computeAutoRestock({
+        quantity: baseQuantity,
+        reservedQty: nextReservedQty,
+        reorderLevel: nextReorderLevel,
+      });
+
+      const shouldUpdateRestockTime = auto.restocked || addedDirectly || auto.quantity > inventory.quantity;
+
+      await tx.inventory.update({
+        where: { productId },
+        data: {
+          quantity: auto.quantity,
+          reservedQty: auto.reservedQty,
+          reorderLevel: auto.reorderLevel,
+          lastRestockedAt: shouldUpdateRestockTime ? new Date() : undefined,
+        },
+      });
     } else if (payload.action === 'ADD_INVENTORY' && payload.productData) {
-      const { productId, quantity, reorderLevel, warehouseLocation } = payload.productData;
-      assertStockQuantity(quantity, reorderLevel);
+      const { productId, quantity, reorderLevel, reservedQty, reserveStock, warehouseLocation } = payload.productData;
+      const initialReorder = reorderLevel !== undefined && reorderLevel !== null ? Number(reorderLevel) : DEFAULT_REORDER_LEVEL;
+      const initialReserve =
+        reservedQty !== undefined && reservedQty !== null
+          ? Number(reservedQty)
+          : reserveStock !== undefined && reserveStock !== null
+            ? Number(reserveStock)
+            : 0;
+      assertStockQuantity(quantity, initialReorder, initialReserve);
       const existing = await tx.inventory.findUnique({ where: { productId } });
       if (existing) {
         throw new AppError('Product already has an inventory record. Use Adjust instead.', 409);
       }
+      const auto = computeAutoRestock({
+        quantity: Number(quantity),
+        reservedQty: initialReserve,
+        reorderLevel: initialReorder,
+      });
       await tx.inventory.create({
         data: {
           productId,
-          quantity: Number(quantity),
-          reservedQty: 0,
-          reorderLevel: reorderLevel ? Number(reorderLevel) : DEFAULT_REORDER_LEVEL,
+          quantity: auto.quantity,
+          reservedQty: auto.reservedQty,
+          reorderLevel: auto.reorderLevel,
           warehouseLocation: warehouseLocation || 'Main Warehouse',
           lastRestockedAt: new Date(),
         },

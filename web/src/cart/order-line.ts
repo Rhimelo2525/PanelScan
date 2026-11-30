@@ -4,9 +4,9 @@ import { formatMinorUnits, formatProductPrice, parsePriceToMinorUnits } from "@/
 import type { CartItem } from "@/types/cart"
 import type { Product } from "@/types/product"
 
-/** Stock that can still be ordered: on hand minus what other orders have reserved. */
+/** Stock that can be ordered: On-hand / Available stock (kept separate from safety Reserve Stock). */
 export function availableQuantity(product: Product): number {
-  return product.inventory ? Math.max(0, product.inventory.quantity - product.inventory.reservedQty) : 0
+  return product.inventory ? Math.max(0, product.inventory.quantity) : 0
 }
 
 /** Product, quantity and subtotal shown before adding to the cart or checking out. */

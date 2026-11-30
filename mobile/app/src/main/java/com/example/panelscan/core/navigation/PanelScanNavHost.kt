@@ -402,7 +402,10 @@ fun PanelScanNavHost(
             composable(Screen.ArMeasurement.route) {
                 ARMeasurementScreen(
                     viewModel = measurementViewModel,
-                    onClose = { navController.popBackStack() },
+                    onClose = {
+                        measurementViewModel.reset()
+                        navController.popBackStack()
+                    },
                     onConfirm = {
                         measurementViewModel.clearConfirmation()
                         navController.navigate(Screen.MeasurementResult.route) {

@@ -21,6 +21,7 @@ import { guessPanel3d, panel3dError, panel3dLabel, panel3dPayload, panel3dStatus
 import { productImageItems, uploadProductImages, type ProductImageItem } from "@/admin/product-images"
 import { Panel3dField } from "@/components/admin/panel-3d-field"
 import { ProductImagesField } from "@/components/admin/product-images-field"
+import { BestSellerBadge } from "@/components/products/best-seller-badge"
 import { ProductImage } from "@/components/products/product-image"
 import {
   AlertDialog,
@@ -108,7 +109,7 @@ export function AdminProductsPage() {
 
   const filtered = useMemo(() => {
     const term = search.trim().toLowerCase()
-    return products.filter((product) => {
+    const matching = products.filter((product) => {
       const matchesSearch =
         term === "" ||
         product.name.toLowerCase().includes(term) ||
@@ -117,23 +118,26 @@ export function AdminProductsPage() {
 
       const matchesCategory = categoryFilter === "" || product.categoryId === categoryFilter
       const stockStatus = getStockStatus(product.inventory)
-      // "Low stock" covers critical items too: they are low stock, just more urgent.
-      const matchesStock = stockFilter === "" || stockStatus === stockFilter || (stockFilter === "LOW_STOCK" && stockStatus === "CRITICAL")
+      const matchesStock = stockFilter === "" || stockStatus === stockFilter
       const matchesStatus =
         statusFilter === "" || (statusFilter === "ACTIVE" ? product.isActive : !product.isActive)
 
       return matchesSearch && matchesCategory && matchesStock && matchesStatus
     })
+    return [...matching].sort((a, b) => {
+      const aBest = Boolean(a.isBestSeller)
+      const bBest = Boolean(b.isBestSeller)
+      if (aBest !== bBest) return aBest ? -1 : 1
+      return (b.quantitySold ?? 0) - (a.quantitySold ?? 0)
+    })
   }, [products, search, categoryFilter, stockFilter, statusFilter])
 
-  // Summary metrics
+  // Summary metrics (3-tier stock rules: 51+ In Stock, 31–50 Low Stock, <= 30 Critical Stock)
   const totalCount = products.length
   const countWithStatus = (status: StockStatus) => products.filter((p) => getStockStatus(p.inventory) === status).length
   const inStockCount = countWithStatus("IN_STOCK")
+  const lowStockCount = countWithStatus("LOW_STOCK")
   const criticalCount = countWithStatus("CRITICAL")
-  // Critical items are low stock too, so they count here as well.
-  const lowStockCount = countWithStatus("LOW_STOCK") + criticalCount
-  const outOfStockCount = countWithStatus("OUT_OF_STOCK")
 
   const columns: Column<Product>[] = [
     {
@@ -149,7 +153,10 @@ export function AdminProductsPage() {
             className="size-12 shrink-0 rounded-md"
           />
           <div className="min-w-0">
-            <p className="font-medium break-words [overflow-wrap:anywhere]">{product.name}</p>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <p className="font-medium break-words [overflow-wrap:anywhere]">{product.name}</p>
+              {product.isBestSeller && <BestSellerBadge />}
+            </div>
             <p className="mt-0.5 text-xs text-muted-foreground">{product.sku}</p>
           </div>
         </div>
@@ -238,18 +245,19 @@ export function AdminProductsPage() {
             <MetricCard
               label="In Stock"
               value={String(inStockCount)}
+              hint="51+ stocks available"
               isLoading={productResource.isLoading}
             />
             <MetricCard
               label="Low Stock"
               value={String(lowStockCount)}
-              hint={`Includes ${criticalCount} critical (at or below half the reorder level)`}
+              hint="31 to 50 stocks (≤ 50)"
               isLoading={productResource.isLoading}
             />
             <MetricCard
-              label="Out of Stock"
-              value={String(outOfStockCount)}
-              hint="Requires immediate replenishment"
+              label="Critical Stock"
+              value={String(criticalCount)}
+              hint="30 stocks or below (≤ 30)"
               isLoading={productResource.isLoading}
             />
           </section>

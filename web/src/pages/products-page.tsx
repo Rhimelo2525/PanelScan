@@ -31,7 +31,7 @@ function getSort(value: string | null, canSeePrices: boolean): ProductSort {
 }
 
 export function ProductsPage() {
-  useDocumentTitle("PVC Wall & Ceiling Panels | PanelScan")
+  useDocumentTitle("WPC Wall & PVC Ceiling Panels | PanelScan")
 
   const [searchParams, setSearchParams] = useSearchParams()
   const search = searchParams.get("search")?.trim() ?? ""
@@ -82,6 +82,14 @@ export function ProductsPage() {
         if (controller.signal.aborted) return
 
         const panelProducts = inScopeProducts(nextResult.products)
+        if (sort === "newest") {
+          panelProducts.sort((a, b) => {
+            if (Boolean(a.isBestSeller) !== Boolean(b.isBestSeller)) {
+              return a.isBestSeller ? -1 : 1
+            }
+            return (b.quantitySold ?? 0) - (a.quantitySold ?? 0)
+          })
+        }
         setCategories(panelCategories)
         setResult({ ...nextResult, products: panelProducts, pagination: { ...nextResult.pagination, total: panelProducts.length } })
       } catch {
@@ -120,9 +128,9 @@ export function ProductsPage() {
     <>
       <section className="border-b border-border bg-secondary/35 py-14 sm:py-18 lg:py-20">
         <Container>
-          <p className="section-eyebrow">PVC panels</p>
+          <p className="section-eyebrow">WPC & PVC panels</p>
           <h1 className="type-h1 mt-5">Wall and ceiling panels</h1>
-          <p className="type-lead mt-5 max-w-2xl">Explore PVC wall and ceiling panel solutions for interior finishing projects. Sizes and availability come straight from current stock.</p>
+          <p className="type-lead mt-5 max-w-2xl">Explore WPC wall and PVC ceiling panel solutions for interior finishing projects. Sizes and availability come straight from current stock.</p>
         </Container>
       </section>
 

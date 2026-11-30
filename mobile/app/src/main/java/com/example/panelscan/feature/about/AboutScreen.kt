@@ -101,14 +101,14 @@ fun AboutScreen(
                         }
 
                         Text(
-                            text = "PVC panelling, supplied and fitted.",
+                            text = "WPC & PVC panelling, supplied and fitted.",
                             style = PanelScan.type.title,
                             color = colors.textPrimary,
                             modifier = Modifier.padding(top = Spacing.xs)
                         )
 
                         Text(
-                            text = "iDISENYO Interior Solutions supplies PVC wall and ceiling panels and provides installation services. PanelScan brings product browsing, ordering, measurement, estimation, and project preview together in one place.",
+                            text = "iDISENYO Interior Solutions supplies WPC wall and PVC ceiling panels and provides installation services. PanelScan brings product browsing, ordering, measurement, estimation, and project preview together in one place.",
                             style = PanelScan.type.body,
                             color = colors.textSecondary
                         )
@@ -128,7 +128,7 @@ fun AboutScreen(
                         )
 
                         Text(
-                            text = "Disenyo Interior Solution supplies and installs PVC wall panels and PVC ceiling panels for interior finishing work. Panels are fixed over existing walls and ceilings, which keeps installation quick and avoids the mess of wet trades.",
+                            text = "Disenyo Interior Solution supplies and installs WPC wall panels and PVC ceiling panels for interior finishing work. Panels are fixed over existing walls and ceilings, which keeps installation quick and avoids the mess of wet trades.",
                             style = PanelScan.type.body,
                             color = colors.textSecondary
                         )
@@ -158,7 +158,7 @@ fun AboutScreen(
                             color = colors.textPrimary
                         )
                         Text(
-                            text = "To provide quality and stylish interior finishing solutions that help customers improve their spaces through reliable PVC wall and ceiling panels, professional service, and convenient ordering.",
+                            text = "To provide quality and stylish interior finishing solutions that help customers improve their spaces through reliable WPC wall and PVC ceiling panels, professional service, and convenient ordering.",
                             style = PanelScan.type.body,
                             color = colors.textSecondary
                         )
@@ -230,7 +230,7 @@ fun AboutScreen(
                             color = colors.textPrimary
                         )
                         Text(
-                            text = "iDISENYO Interior Solutions provides PVC wall panels and PVC ceiling panels for interior finishing applications. The business helps customers improve residential and commercial spaces through the supply of interior panel products and installation services. PanelScan is its digital platform for product browsing, e-commerce, AR scanning and measuring, estimation, 3D project preview, ordering, and installation requests.",
+                            text = "iDISENYO Interior Solutions provides WPC wall panels and PVC ceiling panels for interior finishing applications. The business helps customers improve residential and commercial spaces through the supply of interior panel products and installation services. PanelScan is its digital platform for product browsing, e-commerce, AR scanning and measuring, estimation, 3D project preview, ordering, and installation requests.",
                             style = PanelScan.type.body,
                             color = colors.textSecondary
                         )

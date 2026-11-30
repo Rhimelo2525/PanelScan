@@ -2,7 +2,7 @@ import request from 'supertest';
 import { describe, expect, it } from 'vitest';
 
 import { prisma } from '../../src/config/database';
-import { createCustomer, createModerator, createOwner, createTestProduct } from '../helpers/factories';
+import { createCustomer, createModerator, createOwner, createTestOrder, createTestProduct } from '../helpers/factories';
 import app from '../helpers/testApp';
 
 describe('Inventory module', () => {
@@ -415,6 +415,168 @@ describe('Inventory module', () => {
 
       const dbInventory = await prisma.inventory.findUnique({ where: { productId: product.id } });
       expect(dbInventory?.quantity).toBe(75);
+    });
+
+    it('updates reorderLevel and separate Reserve Stock (reservedQty) in Adjust and auto-restocks 50 units when Available <= Reorder Threshold', async () => {
+      const { token: modToken } = await createModerator();
+      const { token: ownerToken } = await createOwner();
+      const product = await createTestProduct({
+        withInventory: true,
+        quantity: 60,
+        reservedQty: 0,
+        reorderLevel: 10,
+      });
+
+      // Set on-hand quantity to 10 (at threshold 10) with Reserve Stock = 150 and Reorder Threshold = 10.
+      // Auto-restock transfers 50 units from Reserve Stock into On hand -> quantity = 60 (In Stock), reservedQty = 100.
+      const response = await request(app)
+        .patch(`/api/inventory/${product.id}/adjust`)
+        .set('Authorization', `Bearer ${modToken}`)
+        .send({ targetQuantity: 10, reorderLevel: 10, reservedQty: 150 });
+
+      expect(response.status).toBe(200);
+      const requestId = response.body.data.request.id;
+
+      const approveRes = await request(app)
+        .patch(`/api/requests/${requestId}/approve`)
+        .set('Authorization', `Bearer ${ownerToken}`);
+      expect(approveRes.status).toBe(200);
+
+      const dbInventory = await prisma.inventory.findUnique({ where: { productId: product.id } });
+      expect(dbInventory?.reorderLevel).toBe(10);
+      expect(dbInventory?.quantity).toBe(60);
+      expect(dbInventory?.reservedQty).toBe(100);
+      expect(dbInventory?.lastRestockedAt).not.toBeNull();
+    });
+
+    it('transfers whatever remains in Reserve Stock when Reserve Stock is smaller than the deficit, and does not add stock when Reserve Stock is 0', async () => {
+      const { token: modToken } = await createModerator();
+      const { token: ownerToken } = await createOwner();
+      const product = await createTestProduct({
+        withInventory: true,
+        quantity: 35,
+        reservedQty: 4,
+        reorderLevel: 30,
+      });
+
+      // Reduce by 10 -> quantity drops from 35 to 25 (<= 30). Only 4 in Reserve Stock -> transfers 4 -> quantity = 29, reservedQty = 0.
+      const reduceRes = await request(app)
+        .patch(`/api/inventory/${product.id}/reduce`)
+        .set('Authorization', `Bearer ${modToken}`)
+        .send({ quantity: 10 });
+      expect(reduceRes.status).toBe(200);
+
+      const approveReduce = await request(app)
+        .patch(`/api/requests/${reduceRes.body.data.request.id}/approve`)
+        .set('Authorization', `Bearer ${ownerToken}`);
+      expect(approveReduce.status).toBe(200);
+
+      const afterPartial = await prisma.inventory.findUnique({ where: { productId: product.id } });
+      expect(afterPartial?.quantity).toBe(29);
+      expect(afterPartial?.reservedQty).toBe(0);
+      expect(afterPartial?.lastRestockedAt).not.toBeNull();
+      const previousRestockTime = afterPartial?.lastRestockedAt?.getTime();
+
+      // Now Reserve Stock is 0. Reducing by 5 -> quantity = 24 (<= 30), Reserve Stock stays 0, no stock added.
+      const reduceZeroReserve = await request(app)
+        .patch(`/api/inventory/${product.id}/reduce`)
+        .set('Authorization', `Bearer ${modToken}`)
+        .send({ quantity: 5 });
+      expect(reduceZeroReserve.status).toBe(200);
+
+      const approveZeroReserve = await request(app)
+        .patch(`/api/requests/${reduceZeroReserve.body.data.request.id}/approve`)
+        .set('Authorization', `Bearer ${ownerToken}`);
+      expect(approveZeroReserve.status).toBe(200);
+
+      const afterZero = await prisma.inventory.findUnique({ where: { productId: product.id } });
+      expect(afterZero?.quantity).toBe(24);
+      expect(afterZero?.reservedQty).toBe(0);
+      expect(afterZero?.lastRestockedAt?.getTime()).toBe(previousRestockTime);
+    });
+
+    it('identifies the best-selling product by sales volume and pins it at the top of GET /api/inventory', async () => {
+      const { token: ownerToken } = await createOwner();
+      const customer = await createCustomer();
+      const regularProduct = await createTestProduct({ name: 'Regular Wall Panel', withInventory: true, quantity: 60 });
+      const topSellerProduct = await createTestProduct({ name: 'Top Seller Wall Panel', withInventory: true, quantity: 60 });
+
+      await createTestOrder({
+        customerId: customer.user.id,
+        items: [
+          { productId: regularProduct.id, quantity: 2, unitPrice: 100 },
+          { productId: topSellerProduct.id, quantity: 15, unitPrice: 100 },
+        ],
+      });
+
+      const listRes = await request(app).get('/api/inventory').set('Authorization', `Bearer ${ownerToken}`);
+      expect(listRes.status).toBe(200);
+      const rows = listRes.body.data.inventory as Array<{ productId: string; isBestSeller?: boolean; quantitySold?: number }>;
+      expect(rows[0]?.productId).toBe(topSellerProduct.id);
+      expect(rows[0]?.isBestSeller).toBe(true);
+      expect(rows[0]?.quantitySold).toBe(15);
+    });
+
+    it('sends Low Stock (<= 50) and Critical Stock (<= 30) notifications to both MODERATOR and OWNER without duplicate spam within the same tier', async () => {
+      const moderator = await createModerator();
+      const owner = await createOwner();
+      const product = await createTestProduct({
+        name: 'Notification Test Panel',
+        withInventory: true,
+        quantity: 60,
+        reservedQty: 0,
+        reorderLevel: 30,
+      });
+
+      // 1. Drop from 60 (In Stock) to 45 (Low Stock, 31-50) -> triggers Low Stock Warning for both Moderator & Owner
+      const adjustLow = await request(app)
+        .patch(`/api/inventory/${product.id}/adjust`)
+        .set('Authorization', `Bearer ${moderator.token}`)
+        .send({ targetQuantity: 45 });
+      await request(app)
+        .patch(`/api/requests/${adjustLow.body.data.request.id}/approve`)
+        .set('Authorization', `Bearer ${owner.token}`);
+
+      const modLowNotifs = await prisma.notification.findMany({
+        where: { userId: moderator.user.id, title: 'Low Stock Warning' },
+      });
+      const ownerLowNotifs = await prisma.notification.findMany({
+        where: { userId: owner.user.id, title: 'Low Stock Warning' },
+      });
+      expect(modLowNotifs).toHaveLength(1);
+      expect(ownerLowNotifs).toHaveLength(1);
+
+      // 2. Drop from 45 to 35 (still in Low Stock tier 31-50) -> no duplicate Low Stock notification
+      const adjustStillLow = await request(app)
+        .patch(`/api/inventory/${product.id}/adjust`)
+        .set('Authorization', `Bearer ${moderator.token}`)
+        .send({ targetQuantity: 35 });
+      await request(app)
+        .patch(`/api/requests/${adjustStillLow.body.data.request.id}/approve`)
+        .set('Authorization', `Bearer ${owner.token}`);
+
+      const modLowAfterSecond = await prisma.notification.count({
+        where: { userId: moderator.user.id, title: 'Low Stock Warning' },
+      });
+      expect(modLowAfterSecond).toBe(1);
+
+      // 3. Drop from 35 (Low Stock) to 25 (Critical Stock, <= 30) -> triggers urgent Critical Stock Alert for both Moderator & Owner
+      const adjustCritical = await request(app)
+        .patch(`/api/inventory/${product.id}/adjust`)
+        .set('Authorization', `Bearer ${moderator.token}`)
+        .send({ targetQuantity: 25 });
+      await request(app)
+        .patch(`/api/requests/${adjustCritical.body.data.request.id}/approve`)
+        .set('Authorization', `Bearer ${owner.token}`);
+
+      const modCritNotifs = await prisma.notification.findMany({
+        where: { userId: moderator.user.id, title: 'Critical Stock Alert' },
+      });
+      const ownerCritNotifs = await prisma.notification.findMany({
+        where: { userId: owner.user.id, title: 'Critical Stock Alert' },
+      });
+      expect(modCritNotifs).toHaveLength(1);
+      expect(ownerCritNotifs).toHaveLength(1);
     });
   });
 });

@@ -171,7 +171,13 @@ export interface CreateInventoryAdminInput {
   productId: string
   quantity: number
   reorderLevel?: number
+  reservedQty?: number
   warehouseLocation?: string
+}
+
+export interface InventoryAdjustExtraOptions {
+  reorderLevel?: number
+  reservedQty?: number
 }
 
 export function createInventory(body: CreateInventoryAdminInput) {
@@ -193,16 +199,28 @@ export function getAvailableProductsForRecordStock(signal?: AbortSignal) {
   return apiRequest<{ products: Product[] }>("/inventory/available-products", { authenticated: true, signal })
 }
 
-export function addStock(productId: string, quantity: number) {
-  return apiRequest<{ inventory?: InventoryRecord; request?: AdminRequest; requiresApproval?: boolean }>(`/inventory/${productId}/add`, { method: "PATCH", authenticated: true, body: { quantity } })
+export function addStock(productId: string, quantity: number, extra: InventoryAdjustExtraOptions = {}) {
+  return apiRequest<{ inventory?: InventoryRecord; request?: AdminRequest; requiresApproval?: boolean }>(`/inventory/${productId}/add`, {
+    method: "PATCH",
+    authenticated: true,
+    body: { quantity, ...extra },
+  })
 }
 
-export function reduceStock(productId: string, quantity: number) {
-  return apiRequest<{ inventory?: InventoryRecord; request?: AdminRequest; requiresApproval?: boolean }>(`/inventory/${productId}/reduce`, { method: "PATCH", authenticated: true, body: { quantity } })
+export function reduceStock(productId: string, quantity: number, extra: InventoryAdjustExtraOptions = {}) {
+  return apiRequest<{ inventory?: InventoryRecord; request?: AdminRequest; requiresApproval?: boolean }>(`/inventory/${productId}/reduce`, {
+    method: "PATCH",
+    authenticated: true,
+    body: { quantity, ...extra },
+  })
 }
 
-export function adjustStock(productId: string, targetQuantity: number) {
-  return apiRequest<{ inventory?: InventoryRecord; request?: AdminRequest; requiresApproval?: boolean }>(`/inventory/${productId}/adjust`, { method: "PATCH", authenticated: true, body: { targetQuantity } })
+export function adjustStock(productId: string, targetQuantity: number, extra: InventoryAdjustExtraOptions = {}) {
+  return apiRequest<{ inventory?: InventoryRecord; request?: AdminRequest; requiresApproval?: boolean }>(`/inventory/${productId}/adjust`, {
+    method: "PATCH",
+    authenticated: true,
+    body: { targetQuantity, ...extra },
+  })
 }
 
 // ----------------------------------------------------------------- projects

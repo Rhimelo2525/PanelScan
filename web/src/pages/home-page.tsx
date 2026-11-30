@@ -8,7 +8,7 @@ import { useDocumentTitle } from "@/hooks/use-document-title"
 import { useScrollReveal } from "@/hooks/use-scroll-reveal"
 
 export function HomePage() {
-  useDocumentTitle("PVC Wall & Ceiling Panels | PanelScan by Disenyo Interior Solution")
+  useDocumentTitle("WPC Wall & PVC Ceiling Panels | PanelScan by Disenyo Interior Solution")
   // The hero animates on load; everything marked data-rv below reveals as it is reached.
   const revealRef = useScrollReveal<HTMLDivElement>()
   return (

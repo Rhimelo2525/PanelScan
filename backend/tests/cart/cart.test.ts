@@ -114,8 +114,8 @@ describe('Cart module', () => {
 
     it('rejects a product with no available stock with 400', async () => {
       const { token } = await createCustomer();
-      // quantity 5, all 5 already reserved -> 0 available
-      const product = await createTestProduct({ withInventory: true, quantity: 5, reservedQty: 5 });
+      // quantity 0 (Reserve Stock is kept separate from On-hand/Available) -> 0 available
+      const product = await createTestProduct({ withInventory: true, quantity: 0, reservedQty: 5 });
 
       const response = await request(app)
         .post('/api/cart/items')

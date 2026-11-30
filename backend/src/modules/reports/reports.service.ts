@@ -330,6 +330,9 @@ export class ReportsService {
 
     const total = allInventory.length;
     const lowStockCount = allInventory.filter((item) => item.quantity <= item.reorderLevel).length;
+    const inStockCount = allInventory.filter((item) => item.quantity >= 51).length;
+    const lowStockTierCount = allInventory.filter((item) => item.quantity >= 31 && item.quantity <= 50).length;
+    const criticalStockCount = allInventory.filter((item) => item.quantity <= 30).length;
     const pageSlice = allInventory.slice((page - 1) * limit, (page - 1) * limit + limit);
 
     const inventory: InventoryReportRow[] = pageSlice.map((item) => {
@@ -339,7 +342,7 @@ export class ReportsService {
         sku: item.product.sku,
         quantity: item.quantity,
         reservedQty: item.reservedQty,
-        available: item.quantity - item.reservedQty,
+        available: Math.max(0, item.quantity),
         reorderLevel: item.reorderLevel,
         isLowStock: item.quantity <= item.reorderLevel,
         lastRestockedAt: item.lastRestockedAt,
@@ -350,7 +353,13 @@ export class ReportsService {
       return row;
     });
 
-    const summary: InventoryReport['summary'] = { totalItems: total, lowStockCount };
+    const summary: InventoryReport['summary'] = {
+      totalItems: total,
+      lowStockCount,
+      inStockCount,
+      lowStockTierCount,
+      criticalStockCount,
+    };
     if (role === UserRole.OWNER) {
       summary.totalInventoryValue = allInventory.reduce((sum, item) => sum + item.quantity * Number(item.product.price), 0);
     }

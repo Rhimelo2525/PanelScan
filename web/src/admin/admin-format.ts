@@ -70,7 +70,7 @@ export function fullName(person: { firstName: string; lastName: string } | null 
 }
 
 export function availableStock(record: Pick<InventoryRecord, "quantity" | "reservedQty">): number {
-  return record.quantity - record.reservedQty
+  return Math.max(0, record.quantity)
 }
 
 /**

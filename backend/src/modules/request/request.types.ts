@@ -61,7 +61,13 @@ export interface ChangeRequestPayload {
   proposedValues?: Record<string, any>;
   productData?: any;
   updateData?: any;
-  adjustData?: { direction?: 'add' | 'reduce'; quantity?: number; targetQuantity?: number };
+  adjustData?: {
+    direction?: 'add' | 'reduce';
+    quantity?: number;
+    targetQuantity?: number;
+    reorderLevel?: number;
+    reservedQty?: number;
+  };
 }
 
 export const CHANGE_PAYLOAD_DELIMITER = '\n\n__PANELSCAN_CHANGE_PAYLOAD__:\n';

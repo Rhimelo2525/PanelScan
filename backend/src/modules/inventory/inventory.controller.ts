@@ -4,7 +4,7 @@ import type { Request, Response } from 'express';
 import { prisma } from '../../config/database';
 import { AppError } from '../../utils/AppError';
 import { catchAsync } from '../../utils/catchAsync';
-import { DEFAULT_REORDER_LEVEL } from './inventory.constants';
+import { DEFAULT_REORDER_LEVEL, computeAutoRestock } from './inventory.constants';
 import { sendSuccess } from '../../utils/response';
 import { requestService } from '../request/request.service';
 import { parseDescription, serializeDescription } from '../request/request.types';
@@ -42,7 +42,9 @@ export class InventoryController {
       throw new AppError('Owners cannot directly perform operational changes. Changes must be requested by a Moderator and approved by an Owner.', 403);
     }
 
-    const { productId, quantity, reorderLevel, warehouseLocation } = req.body;
+    const { productId, quantity, reorderLevel, reservedQty, reserveStock, warehouseLocation } = req.body;
+    const effectiveReorderLevel = reorderLevel ?? DEFAULT_REORDER_LEVEL;
+    const effectiveReserveStock = reservedQty ?? reserveStock ?? 0;
     const product = await prisma.product.findFirst({ where: { id: productId, deletedAt: null } });
     if (!product) {
       throw new AppError('Product not found.', 404);
@@ -71,6 +73,11 @@ export class InventoryController {
     }
 
     if (req.user?.role === 'MODERATOR') {
+      const auto = computeAutoRestock({
+        quantity,
+        reservedQty: effectiveReserveStock,
+        reorderLevel: effectiveReorderLevel,
+      });
       const summary = `Request to record initial physical stock of ${quantity} units for product "${product.name}" (${product.sku}).`;
       const payload: ChangeRequestPayload = {
         action: 'ADD_INVENTORY',
@@ -82,11 +89,18 @@ export class InventoryController {
         proposedValues: {
           Product: product.name,
           'Product Code': product.sku,
-          'Physical Stock': quantity,
+          'Physical Stock': auto.quantity,
+          'Reserve Stock': auto.reservedQty,
           'Warehouse Location': warehouseLocation || 'Main Warehouse',
-          'Reorder Level': reorderLevel ?? DEFAULT_REORDER_LEVEL,
+          'Reorder Level': auto.reorderLevel,
         },
-        productData: { productId, quantity, reorderLevel: reorderLevel ?? DEFAULT_REORDER_LEVEL, warehouseLocation: warehouseLocation || 'Main Warehouse' },
+        productData: {
+          productId,
+          quantity,
+          reorderLevel: effectiveReorderLevel,
+          reservedQty: effectiveReserveStock,
+          warehouseLocation: warehouseLocation || 'Main Warehouse',
+        },
       };
 
       const request = await requestService.createRequest(req.user.id, {
@@ -162,7 +176,28 @@ export class InventoryController {
       if (proposedStock > STOCK_QUANTITY_MAX) {
         throw new AppError(`Adding ${req.body.quantity} would bring on-hand stock to ${proposedStock}. ${STOCK_QUANTITY_MESSAGE}`, 400);
       }
-      const summary = `Adjust stock for ${product.name} (${product.sku}): Add ${req.body.quantity} units (Current: ${currentStock}, Proposed: ${proposedStock}).`;
+      const nextReorderLevel = req.body.reorderLevel !== undefined ? Number(req.body.reorderLevel) : product.inventory.reorderLevel;
+      const rawReserve = req.body.reservedQty !== undefined ? req.body.reservedQty : req.body.reserveStock;
+      const nextReservedQty = rawReserve !== undefined ? Number(rawReserve) : product.inventory.reservedQty;
+      const auto = computeAutoRestock({
+        quantity: proposedStock,
+        reservedQty: nextReservedQty,
+        reorderLevel: nextReorderLevel,
+      });
+
+      const autoNote = auto.restocked ? ` (Auto-restock transfers ${auto.transferredFromReserve} from Reserve Stock → ${auto.quantity} on hand)` : '';
+      const summary = `Adjust stock for ${product.name} (${product.sku}): Add ${req.body.quantity} units (Current: ${currentStock}, Proposed: ${auto.quantity})${autoNote}.`;
+
+      const currentValues: Record<string, any> = {
+        Stock: currentStock,
+        ...(req.body.reorderLevel !== undefined ? { 'Reorder Threshold': product.inventory.reorderLevel } : {}),
+        ...(rawReserve !== undefined || auto.restocked ? { 'Reserve Stock': product.inventory.reservedQty } : {}),
+      };
+      const proposedValues: Record<string, any> = {
+        Stock: auto.quantity,
+        ...(req.body.reorderLevel !== undefined ? { 'Reorder Threshold': auto.reorderLevel } : {}),
+        ...(rawReserve !== undefined || auto.restocked ? { 'Reserve Stock': auto.reservedQty } : {}),
+      };
 
       const payload: ChangeRequestPayload = {
         action: 'ADJUST_STOCK',
@@ -170,9 +205,15 @@ export class InventoryController {
         productId: product.id,
         productName: product.name,
         sku: product.sku,
-        currentValues: { Stock: currentStock },
-        proposedValues: { Stock: proposedStock },
-        adjustData: { direction: 'add', quantity: req.body.quantity, targetQuantity: proposedStock },
+        currentValues,
+        proposedValues,
+        adjustData: {
+          direction: 'add',
+          quantity: req.body.quantity,
+          targetQuantity: proposedStock,
+          ...(req.body.reorderLevel !== undefined ? { reorderLevel: nextReorderLevel } : {}),
+          ...(rawReserve !== undefined ? { reservedQty: nextReservedQty } : {}),
+        },
       };
 
       const request = await requestService.createRequest(req.user.id, {
@@ -203,13 +244,29 @@ export class InventoryController {
 
     const currentStock = inv.quantity;
     const proposedStock = Math.max(0, currentStock - req.body.quantity);
-
-    if (proposedStock < inv.reservedQty) {
-      throw new AppError(`Cannot reduce stock below reserved quantity (${inv.reservedQty}).`, 400);
-    }
+    const nextReorderLevel = req.body.reorderLevel !== undefined ? Number(req.body.reorderLevel) : inv.reorderLevel;
+    const rawReserve = req.body.reservedQty !== undefined ? req.body.reservedQty : req.body.reserveStock;
+    const nextReservedQty = rawReserve !== undefined ? Number(rawReserve) : inv.reservedQty;
+    const auto = computeAutoRestock({
+      quantity: proposedStock,
+      reservedQty: nextReservedQty,
+      reorderLevel: nextReorderLevel,
+    });
 
     if (req.user?.role === 'MODERATOR') {
-      const summary = `Adjust stock for ${inv.product.name} (${inv.product.sku}): Reduce ${req.body.quantity} units (Current: ${currentStock}, Proposed: ${proposedStock}).`;
+      const autoNote = auto.restocked ? ` (Auto-restock transfers ${auto.transferredFromReserve} from Reserve Stock → ${auto.quantity} on hand)` : '';
+      const summary = `Adjust stock for ${inv.product.name} (${inv.product.sku}): Reduce ${req.body.quantity} units (Current: ${currentStock}, Proposed: ${auto.quantity})${autoNote}.`;
+
+      const currentValues: Record<string, any> = {
+        Stock: currentStock,
+        ...(req.body.reorderLevel !== undefined ? { 'Reorder Threshold': inv.reorderLevel } : {}),
+        ...(rawReserve !== undefined || auto.restocked ? { 'Reserve Stock': inv.reservedQty } : {}),
+      };
+      const proposedValues: Record<string, any> = {
+        Stock: auto.quantity,
+        ...(req.body.reorderLevel !== undefined ? { 'Reorder Threshold': auto.reorderLevel } : {}),
+        ...(rawReserve !== undefined || auto.restocked ? { 'Reserve Stock': auto.reservedQty } : {}),
+      };
 
       const payload: ChangeRequestPayload = {
         action: 'ADJUST_STOCK',
@@ -217,9 +274,15 @@ export class InventoryController {
         productId: inv.productId,
         productName: inv.product.name,
         sku: inv.product.sku,
-        currentValues: { Stock: currentStock },
-        proposedValues: { Stock: proposedStock },
-        adjustData: { direction: 'reduce', quantity: req.body.quantity, targetQuantity: proposedStock },
+        currentValues,
+        proposedValues,
+        adjustData: {
+          direction: 'reduce',
+          quantity: req.body.quantity,
+          targetQuantity: proposedStock,
+          ...(req.body.reorderLevel !== undefined ? { reorderLevel: nextReorderLevel } : {}),
+          ...(rawReserve !== undefined ? { reservedQty: nextReservedQty } : {}),
+        },
       };
 
       const request = await requestService.createRequest(req.user.id, {
@@ -249,18 +312,36 @@ export class InventoryController {
       throw new AppError('Inventory record not found for this product. Use Record Stock for initial physical stock.', 404);
     }
 
-    const targetQuantity = Number(req.body.targetQuantity);
+    const targetQuantity = req.body.targetQuantity !== undefined ? Number(req.body.targetQuantity) : inv.quantity;
     if (!Number.isInteger(targetQuantity) || targetQuantity < 0) {
       throw new AppError('Target quantity must be a non-negative whole number.', 400);
     }
 
-    if (targetQuantity < inv.reservedQty) {
-      throw new AppError(`Cannot reduce stock below reserved quantity (${inv.reservedQty}).`, 400);
-    }
+    const nextReorderLevel = req.body.reorderLevel !== undefined ? Number(req.body.reorderLevel) : inv.reorderLevel;
+    const rawReserve = req.body.reservedQty !== undefined ? req.body.reservedQty : req.body.reserveStock;
+    const nextReservedQty = rawReserve !== undefined ? Number(rawReserve) : inv.reservedQty;
+
+    const auto = computeAutoRestock({
+      quantity: targetQuantity,
+      reservedQty: nextReservedQty,
+      reorderLevel: nextReorderLevel,
+    });
 
     if (req.user?.role === 'MODERATOR') {
       const currentStock = inv.quantity;
-      const summary = `Adjust stock for ${inv.product.name} (${inv.product.sku}): Change on-hand stock from ${currentStock} to ${targetQuantity} units.`;
+      const autoNote = auto.restocked ? ` (Auto-restock transfers ${auto.transferredFromReserve} from Reserve Stock → ${auto.quantity} on hand)` : '';
+      const summary = `Adjust stock for ${inv.product.name} (${inv.product.sku}): Change on-hand stock from ${currentStock} to ${auto.quantity} units${autoNote}.`;
+
+      const currentValues: Record<string, any> = {
+        Stock: currentStock,
+        ...(req.body.reorderLevel !== undefined ? { 'Reorder Threshold': inv.reorderLevel } : {}),
+        ...(rawReserve !== undefined || auto.restocked ? { 'Reserve Stock': inv.reservedQty } : {}),
+      };
+      const proposedValues: Record<string, any> = {
+        Stock: auto.quantity,
+        ...(req.body.reorderLevel !== undefined ? { 'Reorder Threshold': auto.reorderLevel } : {}),
+        ...(rawReserve !== undefined || auto.restocked ? { 'Reserve Stock': auto.reservedQty } : {}),
+      };
 
       const payload: ChangeRequestPayload = {
         action: 'ADJUST_STOCK',
@@ -268,12 +349,14 @@ export class InventoryController {
         productId: inv.productId,
         productName: inv.product.name,
         sku: inv.product.sku,
-        currentValues: { Stock: currentStock },
-        proposedValues: { Stock: targetQuantity },
+        currentValues,
+        proposedValues,
         adjustData: {
           direction: targetQuantity >= currentStock ? 'add' : 'reduce',
           quantity: Math.abs(targetQuantity - currentStock),
           targetQuantity,
+          ...(req.body.reorderLevel !== undefined ? { reorderLevel: nextReorderLevel } : {}),
+          ...(rawReserve !== undefined ? { reservedQty: nextReservedQty } : {}),
         },
       };
 

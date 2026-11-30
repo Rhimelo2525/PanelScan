@@ -7,7 +7,7 @@ import { Container } from "@/components/layout/container"
 import { Separator } from "@/components/ui/separator"
 
 const exploreLinks = [
-  { label: "PVC wall panels", href: "/products?category=wall-panels" },
+  { label: "WPC wall panels", href: "/products?category=wall-panels" },
   { label: "PVC ceiling panels", href: "/products?category=ceiling-panels" },
   { label: "Installation", href: "/#installation" },
   { label: "How ordering works", href: "/#how-it-works" },
@@ -45,7 +45,7 @@ export function SiteFooter() {
         <div className="grid gap-12 sm:grid-cols-2 lg:grid-cols-[1.45fr_1fr_1fr_1fr]">
           <div className="max-w-sm">
             <span className="block w-28 overflow-hidden rounded-lg bg-[#f2e3d5] p-2"><BrandLogo /></span>
-            <p className="mt-6 text-sm leading-6 text-primary-foreground/68">PVC wall and ceiling panels from Disenyo Interior Solution, with online ordering and installation arranged by our own team.</p>
+            <p className="mt-6 text-sm leading-6 text-primary-foreground/68">WPC wall and PVC ceiling panels from Disenyo Interior Solution, with online ordering and installation arranged by our own team.</p>
           </div>
           <div>
             <p className="text-xs font-semibold tracking-[0.16em] text-primary-foreground/50 uppercase">Explore</p>

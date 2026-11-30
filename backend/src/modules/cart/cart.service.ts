@@ -53,7 +53,7 @@ const getPurchasableProductOrThrow = async (
 
 const getAvailableQuantity = (inventory: { quantity: number; reservedQty: number } | null): number => {
   if (!inventory) return 0;
-  return inventory.quantity - inventory.reservedQty;
+  return Math.max(0, inventory.quantity);
 };
 
 export class CartService {

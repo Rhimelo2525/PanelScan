@@ -1,6 +1,7 @@
 import { ArrowUpRight } from "lucide-react"
 import { Link } from "react-router-dom"
 
+import { BestSellerBadge } from "@/components/products/best-seller-badge"
 import { ProductImage } from "@/components/products/product-image"
 import { ProductPrice } from "@/components/products/product-price"
 import { ProductRatings } from "@/components/products/product-ratings"
@@ -46,9 +47,12 @@ export function ProductCard({ product, headingLevel = "h2" }: ProductCardProps) 
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
             <p className="type-label text-primary">{panelTypeLabel(product) ?? product.category.name}</p>
-            <Heading className="mt-2 text-lg leading-snug font-semibold tracking-[-0.025em]">
-              <Link to={`/products/${product.id}`} className="outline-none transition-colors duration-(--motion-fast) group-hover:text-primary after:absolute after:inset-0 after:rounded-xl after:content-['']">{product.name}</Link>
-            </Heading>
+            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+              <Heading className="text-lg leading-snug font-semibold tracking-[-0.025em]">
+                <Link to={`/products/${product.id}`} className="outline-none transition-colors duration-(--motion-fast) group-hover:text-primary after:absolute after:inset-0 after:rounded-xl after:content-['']">{product.name}</Link>
+              </Heading>
+              {product.isBestSeller && <BestSellerBadge />}
+            </div>
           </div>
           <ArrowUpRight className="mt-1 size-4 shrink-0 text-muted-foreground transition-transform duration-(--motion-fast) ease-(--ease-standard) group-hover:translate-x-0.5 group-hover:-translate-y-0.5" aria-hidden="true" />
         </div>

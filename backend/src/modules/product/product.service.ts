@@ -3,6 +3,8 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '../../config/database';
 import { AppError } from '../../utils/AppError';
 import { slugify } from '../../utils/slugify';
+import { getProductSalesMap } from '../inventory/inventory.service';
+import type { ProductSalesRank } from '../inventory/inventory.service';
 import type { CreateProductInput, UpdateProductInput } from './product.validation';
 
 const productInclude = {
@@ -15,16 +17,30 @@ export type ProductWithRelations = Prisma.ProductGetPayload<{ include: typeof pr
 
 export type PublicProduct = Omit<ProductWithRelations, 'price'> & {
   price: Prisma.Decimal | null;
+  isBestSeller?: boolean;
+  quantitySold?: number;
 };
 
-export const sanitizeProduct = (product: ProductWithRelations, isAuthenticated: boolean): PublicProduct => {
+export const sanitizeProduct = (
+  product: ProductWithRelations,
+  isAuthenticated: boolean,
+  sales?: ProductSalesRank,
+): PublicProduct => {
+  const quantitySold = sales ? (sales.salesByProductId.get(product.id) ?? 0) : 0;
+  const isBestSeller = sales ? sales.bestSellerProductIds.has(product.id) : false;
   if (!isAuthenticated) {
     return {
       ...product,
       price: null,
+      isBestSeller,
+      quantitySold,
     };
   }
-  return product;
+  return {
+    ...product,
+    isBestSeller,
+    quantitySold,
+  };
 };
 
 export interface ProductFilters {
@@ -96,19 +112,32 @@ export class ProductService {
         : {}),
     };
 
-    const [products, total] = await Promise.all([
+    const [allProducts, sales] = await Promise.all([
       prisma.product.findMany({
         where,
         orderBy: buildOrderBy(filters.sortBy, filters.sortOrder),
-        skip: (page - 1) * limit,
-        take: limit,
         include: productInclude,
       }),
-      prisma.product.count({ where }),
+      getProductSalesMap(),
     ]);
 
+    const sanitized = allProducts.map((p) => sanitizeProduct(p, isAuthenticated, sales));
+
+    // When not explicitly sorting by price or name, pin the Best Seller(s) to the top of the list.
+    if (filters.sortBy !== 'price' && filters.sortBy !== 'name' && sales.maxUnitsSold > 0) {
+      sanitized.sort((a, b) => {
+        if (Boolean(a.isBestSeller) !== Boolean(b.isBestSeller)) {
+          return a.isBestSeller ? -1 : 1;
+        }
+        return (b.quantitySold ?? 0) - (a.quantitySold ?? 0);
+      });
+    }
+
+    const total = sanitized.length;
+    const products = sanitized.slice((page - 1) * limit, (page - 1) * limit + limit);
+
     return {
-      products: products.map((p) => sanitizeProduct(p, isAuthenticated)),
+      products,
       pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
     };
   }
@@ -126,18 +155,21 @@ export class ProductService {
   }
 
   async getProductById(id: string, isAuthenticated = false, isStaff = false): Promise<PublicProduct> {
-    const product = await prisma.product.findFirst({
-      where: {
-        id,
-        deletedAt: null,
-        ...(isStaff ? {} : { isActive: true }),
-      },
-      include: productInclude,
-    });
+    const [product, sales] = await Promise.all([
+      prisma.product.findFirst({
+        where: {
+          id,
+          deletedAt: null,
+          ...(isStaff ? {} : { isActive: true }),
+        },
+        include: productInclude,
+      }),
+      getProductSalesMap(),
+    ]);
     if (!product) {
       throw new AppError('Product not found.', 404);
     }
-    return sanitizeProduct(product, isAuthenticated);
+    return sanitizeProduct(product, isAuthenticated, sales);
   }
 
   async createProduct(input: CreateProductInput): Promise<ProductWithRelations> {

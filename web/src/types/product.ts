@@ -45,6 +45,8 @@ export interface Product {
   category: Pick<Category, "id" | "name" | "slug">
   images: ProductImage[]
   inventory: ProductInventory | null
+  isBestSeller?: boolean
+  quantitySold?: number
 }
 
 export interface PaginationMeta {

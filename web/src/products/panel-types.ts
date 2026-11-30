@@ -2,7 +2,7 @@ import type { Category } from "@/types/category"
 import type { Product } from "@/types/product"
 
 /**
- * Disenyo Interior Solution sells two things: PVC wall panels and PVC ceiling
+ * Disenyo Interior Solution sells two things: WPC wall panels and PVC ceiling
  * panels. This module is the single place that knows that, so no page has to
  * compare category strings on its own.
  *
@@ -31,7 +31,7 @@ export const PANEL_TYPES: readonly PanelTypeDefinition[] = [
   {
     type: "wall",
     slug: "wall-panels",
-    label: "PVC Wall Panels",
+    label: "WPC Wall Panels",
     shortLabel: "Wall panels",
     tagline: "Feature walls, living areas, and commercial interiors.",
     description:

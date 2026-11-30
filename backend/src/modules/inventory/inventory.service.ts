@@ -2,7 +2,7 @@ import { Prisma, RequestStatus, RequestType } from '@prisma/client';
 
 import { prisma } from '../../config/database';
 import { AppError } from '../../utils/AppError';
-import { DEFAULT_REORDER_LEVEL } from './inventory.constants';
+import { DEFAULT_REORDER_LEVEL, computeAutoRestock } from './inventory.constants';
 import { notifyStockLevelChange } from '../notifications/notification.triggers';
 import { parseDescription } from '../request/request.types';
 
@@ -10,7 +10,69 @@ const inventoryInclude = {
   product: { select: { id: true, name: true, sku: true, slug: true } },
 } satisfies Prisma.InventoryInclude;
 
-export type InventoryWithProduct = Prisma.InventoryGetPayload<{ include: typeof inventoryInclude }>;
+type RawInventoryWithProduct = Prisma.InventoryGetPayload<{ include: typeof inventoryInclude }>;
+
+export type InventoryWithProduct = RawInventoryWithProduct & {
+  isBestSeller?: boolean;
+  quantitySold?: number;
+  product: RawInventoryWithProduct['product'] & {
+    isBestSeller?: boolean;
+    quantitySold?: number;
+  };
+};
+
+export interface ProductSalesRank {
+  salesByProductId: Map<string, number>;
+  bestSellerProductIds: Set<string>;
+  maxUnitsSold: number;
+}
+
+/**
+ * Computes lifetime non-cancelled units sold per product and identifies the
+ * top/best-selling product(s) with the highest sales volume (> 0).
+ */
+export async function getProductSalesMap(): Promise<ProductSalesRank> {
+  const grouped = await prisma.orderItem.groupBy({
+    by: ['productId'],
+    where: { order: { status: { not: 'CANCELLED' } } },
+    _sum: { quantity: true },
+  });
+  const salesByProductId = new Map<string, number>();
+  let maxUnitsSold = 0;
+  for (const row of grouped) {
+    const units = row._sum.quantity ?? 0;
+    if (units > 0) {
+      salesByProductId.set(row.productId, units);
+      if (units > maxUnitsSold) {
+        maxUnitsSold = units;
+      }
+    }
+  }
+  const bestSellerProductIds = new Set<string>();
+  if (maxUnitsSold > 0) {
+    for (const [pid, units] of salesByProductId.entries()) {
+      if (units === maxUnitsSold) {
+        bestSellerProductIds.add(pid);
+      }
+    }
+  }
+  return { salesByProductId, bestSellerProductIds, maxUnitsSold };
+}
+
+function attachBestSellerToInventory(item: RawInventoryWithProduct, sales: ProductSalesRank): InventoryWithProduct {
+  const quantitySold = sales.salesByProductId.get(item.productId) ?? 0;
+  const isBestSeller = sales.bestSellerProductIds.has(item.productId);
+  return {
+    ...item,
+    isBestSeller,
+    quantitySold,
+    product: {
+      ...item.product,
+      isBestSeller,
+      quantitySold,
+    },
+  };
+}
 
 export interface InventoryListFilters {
   page?: number;
@@ -33,6 +95,28 @@ const DEFAULT_PAGE = 1;
 const DEFAULT_LIMIT = 50;
 
 export class InventoryService {
+  private async ensureAutoRestocked(item: InventoryWithProduct): Promise<InventoryWithProduct> {
+    const auto = computeAutoRestock({
+      quantity: item.quantity,
+      reservedQty: item.reservedQty,
+      reorderLevel: item.reorderLevel,
+    });
+    if (!auto.restocked) {
+      return item;
+    }
+    const updated = await prisma.inventory.update({
+      where: { productId: item.productId },
+      data: {
+        quantity: auto.quantity,
+        reservedQty: auto.reservedQty,
+        lastRestockedAt: new Date(),
+      },
+      include: inventoryInclude,
+    });
+    await notifyStockLevelChange({ productId: item.productId, previousQuantity: item.quantity });
+    return updated;
+  }
+
   async getAllInventory(filters: InventoryListFilters): Promise<PaginatedInventory> {
     const page = filters.page ?? DEFAULT_PAGE;
     const limit = filters.limit ?? DEFAULT_LIMIT;
@@ -41,16 +125,30 @@ export class InventoryService {
       product: { deletedAt: null },
     };
 
-    const [inventory, total] = await Promise.all([
+    const [rawInventory, sales] = await Promise.all([
       prisma.inventory.findMany({
         where,
         include: inventoryInclude,
         orderBy: { updatedAt: 'desc' },
-        skip: (page - 1) * limit,
-        take: limit,
       }),
-      prisma.inventory.count({ where }),
+      getProductSalesMap(),
     ]);
+
+    const restocked = await Promise.all(rawInventory.map((item) => this.ensureAutoRestocked(item)));
+    const enriched = restocked.map((item) => attachBestSellerToInventory(item, sales));
+
+    // Pin Best Seller(s) at the very top, then sort by recorded sales volume, then by updatedAt desc.
+    enriched.sort((a, b) => {
+      if (Boolean(a.isBestSeller) !== Boolean(b.isBestSeller)) {
+        return a.isBestSeller ? -1 : 1;
+      }
+      const salesDiff = (b.quantitySold ?? 0) - (a.quantitySold ?? 0);
+      if (salesDiff !== 0) return salesDiff;
+      return b.updatedAt.getTime() - a.updatedAt.getTime();
+    });
+
+    const total = enriched.length;
+    const inventory = enriched.slice((page - 1) * limit, (page - 1) * limit + limit);
 
     return {
       inventory,
@@ -59,11 +157,15 @@ export class InventoryService {
   }
 
   async getInventoryByProductId(productId: string): Promise<InventoryWithProduct> {
-    const inventory = await prisma.inventory.findUnique({ where: { productId }, include: inventoryInclude });
+    const [inventory, sales] = await Promise.all([
+      prisma.inventory.findUnique({ where: { productId }, include: inventoryInclude }),
+      getProductSalesMap(),
+    ]);
     if (!inventory) {
       throw new AppError('Inventory record not found for this product.', 404);
     }
-    return inventory;
+    const restocked = await this.ensureAutoRestocked(inventory);
+    return attachBestSellerToInventory(restocked, sales);
   }
 
   /**
@@ -73,12 +175,18 @@ export class InventoryService {
    * reorderLevel) without a raw query.
    */
   async getLowStockReport(): Promise<InventoryWithProduct[]> {
-    const allInventory = await prisma.inventory.findMany({
-      where: { product: { deletedAt: null } },
-      include: inventoryInclude,
-      orderBy: { quantity: 'asc' },
-    });
-    return allInventory.filter((item) => item.quantity <= item.reorderLevel);
+    const [rawInventory, sales] = await Promise.all([
+      prisma.inventory.findMany({
+        where: { product: { deletedAt: null } },
+        include: inventoryInclude,
+        orderBy: { quantity: 'asc' },
+      }),
+      getProductSalesMap(),
+    ]);
+    const allInventory = await Promise.all(rawInventory.map((item) => this.ensureAutoRestocked(item)));
+    return allInventory
+      .filter((item) => item.quantity <= item.reorderLevel)
+      .map((item) => attachBestSellerToInventory(item, sales));
   }
 
   /**
@@ -124,6 +232,7 @@ export class InventoryService {
     quantity: number,
     reorderLevel = DEFAULT_REORDER_LEVEL,
     warehouseLocation = 'Main Warehouse',
+    reservedQty = 0,
   ): Promise<InventoryWithProduct> {
     const product = await prisma.product.findFirst({ where: { id: productId, deletedAt: null } });
     if (!product) {
@@ -135,36 +244,47 @@ export class InventoryService {
       throw new AppError('An inventory record already exists for this product. Use Adjust to modify stock.', 400);
     }
 
+    const auto = computeAutoRestock({ quantity, reservedQty, reorderLevel });
+
     const created = await prisma.inventory.create({
       data: {
         productId,
-        quantity,
-        reservedQty: 0,
-        reorderLevel,
+        quantity: auto.quantity,
+        reservedQty: auto.reservedQty,
+        reorderLevel: auto.reorderLevel,
         warehouseLocation,
         lastRestockedAt: new Date(),
       },
       include: inventoryInclude,
     });
-    await notifyStockLevelChange({ productId, previousQuantity: 0 });
+    await notifyStockLevelChange({ productId, previousQuantity: null });
     return created;
   }
 
-  async adjustStock(productId: string, targetQuantity: number): Promise<InventoryWithProduct> {
+  async adjustStock(
+    productId: string,
+    targetQuantity: number,
+    options?: { reorderLevel?: number; reservedQty?: number },
+  ): Promise<InventoryWithProduct> {
     const { updated, previousQuantity } = await prisma.$transaction(async (tx) => {
       const inventory = await tx.inventory.findUnique({ where: { productId } });
       if (!inventory) {
         throw new AppError('Inventory record not found for this product.', 404);
       }
-      if (targetQuantity < inventory.reservedQty) {
-        throw new AppError(`Cannot reduce stock below reserved quantity (${inventory.reservedQty}).`, 400);
-      }
+
+      const auto = computeAutoRestock({
+        quantity: targetQuantity,
+        reservedQty: options?.reservedQty ?? inventory.reservedQty,
+        reorderLevel: options?.reorderLevel ?? inventory.reorderLevel,
+      });
 
       const next = await tx.inventory.update({
         where: { productId },
         data: {
-          quantity: targetQuantity,
-          lastRestockedAt: targetQuantity > inventory.quantity ? new Date() : undefined,
+          quantity: auto.quantity,
+          reservedQty: auto.reservedQty,
+          reorderLevel: auto.reorderLevel,
+          lastRestockedAt: auto.restocked || auto.quantity > inventory.quantity ? new Date() : undefined,
         },
         include: inventoryInclude,
       });
@@ -182,33 +302,56 @@ export class InventoryService {
     await prisma.inventory.delete({ where: { productId } });
   }
 
-  async addStock(productId: string, quantity: number): Promise<InventoryWithProduct> {
+  async addStock(
+    productId: string,
+    quantity: number,
+    options?: { reorderLevel?: number; reservedQty?: number },
+  ): Promise<InventoryWithProduct> {
+    let previousQuantity = 0;
     const updated = await prisma.$transaction(async (tx) => {
       const product = await tx.product.findFirst({ where: { id: productId, deletedAt: null } });
       if (!product) {
         throw new AppError('Product not found.', 404);
       }
 
+      const existing = await tx.inventory.findUnique({ where: { productId } });
+      previousQuantity = existing?.quantity ?? 0;
+
+      const auto = computeAutoRestock({
+        quantity: previousQuantity + quantity,
+        reservedQty: options?.reservedQty ?? existing?.reservedQty ?? 0,
+        reorderLevel: options?.reorderLevel ?? existing?.reorderLevel ?? DEFAULT_REORDER_LEVEL,
+      });
+
       return tx.inventory.upsert({
         where: { productId },
-        update: { quantity: { increment: quantity }, lastRestockedAt: new Date() },
+        update: {
+          quantity: auto.quantity,
+          reservedQty: auto.reservedQty,
+          reorderLevel: auto.reorderLevel,
+          lastRestockedAt: new Date(),
+        },
         create: {
           productId,
-          quantity,
-          reservedQty: 0,
-          reorderLevel: DEFAULT_REORDER_LEVEL,
+          quantity: auto.quantity,
+          reservedQty: auto.reservedQty,
+          reorderLevel: auto.reorderLevel,
           warehouseLocation: 'Main Warehouse',
           lastRestockedAt: new Date(),
         },
         include: inventoryInclude,
       });
     });
-    // Either branch of the upsert leaves quantity exactly `quantity` above where it was (0 for a brand-new record).
-    await notifyStockLevelChange({ productId, previousQuantity: updated.quantity - quantity });
+    await notifyStockLevelChange({ productId, previousQuantity });
     return updated;
   }
 
-  async reduceStock(productId: string, quantity: number): Promise<InventoryWithProduct> {
+  async reduceStock(
+    productId: string,
+    quantity: number,
+    options?: { reorderLevel?: number; reservedQty?: number },
+  ): Promise<InventoryWithProduct> {
+    let previousQuantity = 0;
     const updated = await prisma.$transaction(async (tx) => {
       const inventory = await tx.inventory.findUnique({ where: { productId } });
       if (!inventory) {
@@ -218,13 +361,25 @@ export class InventoryService {
         throw new AppError(`Insufficient stock to reduce. Current quantity: ${inventory.quantity}.`, 400);
       }
 
+      previousQuantity = inventory.quantity;
+      const auto = computeAutoRestock({
+        quantity: inventory.quantity - quantity,
+        reservedQty: options?.reservedQty ?? inventory.reservedQty,
+        reorderLevel: options?.reorderLevel ?? inventory.reorderLevel,
+      });
+
       return tx.inventory.update({
         where: { productId },
-        data: { quantity: { decrement: quantity } },
+        data: {
+          quantity: auto.quantity,
+          reservedQty: auto.reservedQty,
+          reorderLevel: auto.reorderLevel,
+          lastRestockedAt: auto.restocked ? new Date() : undefined,
+        },
         include: inventoryInclude,
       });
     });
-    await notifyStockLevelChange({ productId, previousQuantity: updated.quantity + quantity });
+    await notifyStockLevelChange({ productId, previousQuantity });
     return updated;
   }
 

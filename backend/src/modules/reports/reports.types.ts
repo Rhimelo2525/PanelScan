@@ -124,6 +124,9 @@ export interface InventoryReportRow {
 export interface InventoryReportSummary {
   totalItems: number;
   lowStockCount: number;
+  inStockCount?: number;
+  lowStockTierCount?: number;
+  criticalStockCount?: number;
   totalInventoryValue?: number;
 }
 

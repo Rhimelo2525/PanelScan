@@ -5,6 +5,7 @@ import { Link, useParams } from "react-router-dom"
 import { ApiRequestError } from "@/api/client"
 import { getProductById, getProducts } from "@/api/products"
 import { Container } from "@/components/layout/container"
+import { BestSellerBadge } from "@/components/products/best-seller-badge"
 import { CatalogError } from "@/components/products/catalog-states"
 import { ProductCard } from "@/components/products/product-card"
 import { ProductDetailSkeleton } from "@/components/products/product-detail-skeleton"
@@ -96,7 +97,7 @@ export function ProductDetailPage() {
         <div className="max-w-2xl">
           <p className="section-eyebrow">Outside the current range</p>
           <h1 className="type-h1 mt-5">This product is not part of the PVC range.</h1>
-          <p className="mt-5 text-lg leading-8 text-muted-foreground">Disenyo Interior Solution currently supplies PVC wall panels and PVC ceiling panels. <span className="font-medium text-foreground">{product.name}</span> is a reference catalogue item and is not offered for sale.</p>
+          <p className="mt-5 text-lg leading-8 text-muted-foreground">Disenyo Interior Solution currently supplies WPC wall panels and PVC ceiling panels. <span className="font-medium text-foreground">{product.name}</span> is a reference catalogue item and is not offered for sale.</p>
           <p className="type-caption mt-4">{REFERENCE_CATALOGUE_NOTICE}</p>
           <div className="mt-8 flex flex-wrap gap-3">
             <Button asChild><Link to="/products"><ArrowLeft data-icon="inline-start" aria-hidden="true" />Browse PVC panels</Link></Button>
@@ -136,7 +137,10 @@ export function ProductDetailPage() {
           <ProductGallery product={product} />
 
           <div className="lg:pt-2">
-            <h1 className="type-h1">{product.name}</h1>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h1 className="type-h1">{product.name}</h1>
+              {product.isBestSeller && <BestSellerBadge className="px-2.5 py-1 text-xs" />}
+            </div>
             {/* Panel type and stock side by side under the name. */}
             <div className="mt-5 flex flex-wrap items-center gap-2">
               <Badge variant="outline" className="h-auto rounded-full px-3 py-1 text-sm font-medium">{panelTypeLabel(product) ?? product.category.name}</Badge>

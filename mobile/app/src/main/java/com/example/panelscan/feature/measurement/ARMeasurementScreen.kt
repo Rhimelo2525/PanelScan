@@ -1,6 +1,7 @@
 package com.example.panelscan.feature.measurement
 
 import android.view.HapticFeedbackConstants
+import androidx.activity.compose.BackHandler
 import java.io.File
 import androidx.compose.runtime.key
 import org.json.JSONObject
@@ -225,6 +226,16 @@ fun ARMeasurementScreen(
         }
     }
 
+    fun quitArMeasurement() {
+        controller.stopRecording()
+        viewModel.reset()
+        onClose()
+    }
+
+    BackHandler(enabled = !takingWallPhoto) {
+        quitArMeasurement()
+    }
+
     Box(modifier = modifier.fillMaxSize().background(Color.Black)) {
         key(controller) { AndroidView(
             // Tapping the scene places the point the reticle is already validating — the
@@ -289,7 +300,7 @@ fun ARMeasurementScreen(
         ) {
             TopControls(
                 state = arState,
-                onClose = { controller.stopRecording(); onClose() },
+                onClose = { quitArMeasurement() },
                 onToggleTorch = { toggleTorch() },
                 onOpenAdvanced = { showAdvanced = true },
                 onOpenHelp = { showHelpDialog = true },
@@ -404,19 +415,8 @@ fun ARMeasurementScreen(
         (arState.phase as? ArPhase.Error)?.let { error ->
             ArErrorPanel(
                 message = error.message,
-                onClose = onClose,
+                onClose = { quitArMeasurement() },
                 modifier = Modifier.align(Alignment.Center)
-            )
-        }
-    }
-
-    LaunchedEffect(arState.widthMeters, arState.heightMeters, arState.areaSquareMeters, arState.pointCount, arState.replaying) {
-        if (arState.pointCount > 0 && !arState.replaying) {
-            viewModel.applyArMeasurement(
-                arState.widthMeters,
-                arState.heightMeters,
-                arState.pointCount,
-                arState.areaSquareMeters
             )
         }
     }

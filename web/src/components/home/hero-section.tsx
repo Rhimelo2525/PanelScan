@@ -7,7 +7,7 @@ import { Container } from "@/components/layout/container"
 import { Button } from "@/components/ui/button"
 import { useParallax } from "@/hooks/use-scroll-reveal"
 
-const HEADLINE = "PVC wall & ceiling panels for modern interiors."
+const HEADLINE = "WPC wall & PVC ceiling panels for modern interiors."
 
 /**
  * The hero states the business plainly: PVC wall and ceiling panels. The two

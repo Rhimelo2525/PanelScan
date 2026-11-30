@@ -12,6 +12,8 @@
 import { NotificationType, Prisma, UserRole } from '@prisma/client';
 
 import { prisma } from '../../config/database';
+import { STOCK_CRITICAL_THRESHOLD, STOCK_LOW_THRESHOLD, getStockTier } from '../inventory/inventory.constants';
+import type { StockTier } from '../inventory/inventory.constants';
 import { createNotification } from './notification.service';
 import type { CreateNotificationParams } from './notification.types';
 
@@ -124,18 +126,19 @@ export const describeError = (error: unknown): string => {
 
 export interface StockChange {
   productId: string;
-  previousQuantity: number;
+  /** Previous on-hand quantity before the change, or null when a brand-new inventory record is created. */
+  previousQuantity: number | null;
 }
 
 /**
- * Compares a product's current on-hand quantity with what it was before a
- * change and raises alerts only when a threshold is actually CROSSED, so
- * repeated sales of an already-low product don't re-alert every time:
- *  - above reorder level -> at/below it (still > 0): staff "Low stock alert"
- *  - above 0 -> 0: staff "Out of stock"
- *  - 0 -> above 0: "Back in stock" to customers who have it in their cart
- * Uses on-hand `quantity` against `reorderLevel`, the same rule as the
- * inventory module's low-stock report.
+ * Compares a product's current on-hand / available quantity with what it was
+ * before a change (sales, project deductions, or manual stock edits) and raises
+ * role-targeted notifications to both MODERATOR and OWNER only when a stock
+ * tier threshold is crossed downwards:
+ *  - Crosses into Low Stock (31–50, <= 50) from In Stock (51+): Low Stock Warning
+ *  - Crosses into Critical Stock (<= 30) from In Stock (51+) or Low Stock (31–50): Urgent Critical Stock Alert
+ *  - Stays within the same tier (e.g., 45 -> 40 in Low Stock, or 25 -> 20 in Critical Stock): suppressed to avoid duplicate spam alerts
+ *  - Crosses from 0 to > 0: "Back in stock" to customers who have it in their cart
  */
 export const notifyStockLevelChange = async ({ productId, previousQuantity }: StockChange): Promise<void> => {
   try {
@@ -146,25 +149,45 @@ export const notifyStockLevelChange = async ({ productId, previousQuantity }: St
     if (!inventory || inventory.product.deletedAt) return;
 
     const { quantity, reorderLevel, product } = inventory;
-    const metadata = { productId, quantity, reorderLevel };
+    const currentTier: StockTier = getStockTier(quantity);
+    const previousTier: StockTier =
+      previousQuantity === null || previousQuantity === undefined ? 'IN_STOCK' : getStockTier(previousQuantity);
+    const droppedOrNew = previousQuantity === null || previousQuantity === undefined || quantity < previousQuantity;
 
-    if (quantity <= 0 && previousQuantity > 0) {
+    if (droppedOrNew && currentTier === 'CRITICAL' && previousTier !== 'CRITICAL') {
+      const outNote = quantity <= 0 ? '0 units remaining (Out of Stock)' : `${quantity} unit(s) remaining`;
       await notifyStaff({
         type: NotificationType.SYSTEM,
-        title: 'Out of stock',
-        message: `${product.name} (${product.sku}) is now out of stock.`,
-        metadata: { ...metadata, event: 'OUT_OF_STOCK' },
+        roles: [UserRole.MODERATOR, UserRole.OWNER],
+        title: 'Critical Stock Alert',
+        message: `URGENT: ${product.name} (${product.sku}) has dropped to Critical Stock — ${outNote} (Critical threshold: ≤ ${STOCK_CRITICAL_THRESHOLD}). Immediate restock is required.`,
+        metadata: {
+          productId,
+          quantity,
+          reorderLevel,
+          tier: 'CRITICAL',
+          threshold: STOCK_CRITICAL_THRESHOLD,
+          event: 'CRITICAL_STOCK',
+        },
       });
-    } else if (quantity > 0 && quantity <= reorderLevel && previousQuantity > reorderLevel) {
+    } else if (droppedOrNew && currentTier === 'LOW_STOCK' && previousTier === 'IN_STOCK') {
       await notifyStaff({
         type: NotificationType.SYSTEM,
-        title: 'Low stock alert',
-        message: `${product.name} (${product.sku}) is down to ${quantity} in stock (reorder level ${reorderLevel}).`,
-        metadata: { ...metadata, event: 'LOW_STOCK' },
+        roles: [UserRole.MODERATOR, UserRole.OWNER],
+        title: 'Low Stock Warning',
+        message: `Warning: ${product.name} (${product.sku}) has dropped to Low Stock with ${quantity} unit(s) remaining (Low stock range: 31–${STOCK_LOW_THRESHOLD}, ≤ ${STOCK_LOW_THRESHOLD} threshold).`,
+        metadata: {
+          productId,
+          quantity,
+          reorderLevel,
+          tier: 'LOW_STOCK',
+          threshold: STOCK_LOW_THRESHOLD,
+          event: 'LOW_STOCK',
+        },
       });
     }
 
-    if (previousQuantity <= 0 && quantity > 0 && product.isActive) {
+    if (previousQuantity !== null && previousQuantity !== undefined && previousQuantity <= 0 && quantity > 0 && product.isActive) {
       const carts = await prisma.cart.findMany({ where: { items: { some: { productId } } }, select: { customerId: true } });
       await Promise.all(
         carts.map((cart) =>

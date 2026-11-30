@@ -5,7 +5,7 @@ import { toast } from "sonner"
 import { addStock, adjustStock, createInventory, deleteInventory, getAvailableProductsForRecordStock, getInventory, getInventoryReport, reduceStock } from "@/api/admin"
 import { availableStock, formatCount, formatDate, formatMoney } from "@/admin/admin-format"
 import { useConfirm } from "@/components/confirm/use-confirm"
-import { getStockStatus, STOCK_STATUS_LABELS, STOCK_STATUS_OPTIONS } from "@/lib/stock-status"
+import { getStockStatus, previewAutoRestock, STOCK_STATUS_LABELS, STOCK_STATUS_OPTIONS } from "@/lib/stock-status"
 import { getAdminErrorMessage, useAdminResource } from "@/admin/use-admin-resource"
 import { useAuth } from "@/auth/use-auth"
 import { AdminPageHeader } from "@/components/admin/admin-page-header"
@@ -15,6 +15,7 @@ import { FilterBar, FilterSelect } from "@/components/admin/filter-bar"
 import { MetricCard } from "@/components/admin/metric-card"
 import { StatusBadge } from "@/components/admin/status-badge"
 import { STOCK_QUANTITY_MAX, STOCK_QUANTITY_MESSAGE, StockQuantityInput } from "@/components/admin/stock-quantity-input"
+import { BestSellerBadge } from "@/components/products/best-seller-badge"
 import {
   AlertDialog,
   AlertDialogAction,
@@ -57,14 +58,25 @@ export function AdminInventoryPage() {
   const records = useMemo(() => inventory.data?.inventory ?? [], [inventory.data])
   const filtered = useMemo(() => {
     const term = search.trim().toLowerCase()
-    return records.filter((record) => {
+    const matching = records.filter((record) => {
       const matchesTerm = term === "" || record.product.name.toLowerCase().includes(term) || record.product.sku.toLowerCase().includes(term)
       const matchesStatus = statusFilter === "" || getStockStatus(record) === statusFilter
       return matchesTerm && matchesStatus
     })
+    return [...matching].sort((a, b) => {
+      const aBest = Boolean(a.isBestSeller || a.product?.isBestSeller)
+      const bBest = Boolean(b.isBestSeller || b.product?.isBestSeller)
+      if (aBest !== bBest) return aBest ? -1 : 1
+      const aSold = a.quantitySold ?? a.product?.quantitySold ?? 0
+      const bSold = b.quantitySold ?? b.product?.quantitySold ?? 0
+      return bSold - aSold
+    })
   }, [records, search, statusFilter])
 
   const summary = report.data?.summary
+  const inStockCount = summary?.inStockCount ?? records.filter((r) => getStockStatus(r) === "IN_STOCK").length
+  const lowStockTierCount = summary?.lowStockTierCount ?? records.filter((r) => getStockStatus(r) === "LOW_STOCK").length
+  const criticalStockCount = summary?.criticalStockCount ?? records.filter((r) => getStockStatus(r) === "CRITICAL").length
 
   return (
     <div className="space-y-6">
@@ -83,11 +95,12 @@ export function AdminInventoryPage() {
 
       {inventory.error ? <ErrorState message={inventory.error} onRetry={inventory.reload} /> : (
         <>
-          <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4" aria-label="Inventory summary">
-            <MetricCard label="Tracked products" value={formatCount(summary?.totalItems)} isLoading={report.isLoading} icon={Boxes} />
-            <MetricCard label="Low stock" value={formatCount(summary?.lowStockCount)} hint="At or below reorder level" isLoading={report.isLoading} />
+          <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5" aria-label="Inventory summary">
+            <MetricCard label="Tracked products" value={formatCount(summary?.totalItems ?? records.length)} isLoading={report.isLoading} icon={Boxes} />
+            <MetricCard label="In Stock" value={formatCount(inStockCount)} hint="51+ stocks available" isLoading={report.isLoading && inventory.isLoading} />
+            <MetricCard label="Low Stock" value={formatCount(lowStockTierCount)} hint="31 to 50 stocks (≤ 50)" isLoading={report.isLoading && inventory.isLoading} />
+            <MetricCard label="Critical Stock" value={formatCount(criticalStockCount)} hint="30 stocks or below (≤ 30)" isLoading={report.isLoading && inventory.isLoading} />
             <MetricCard label="Inventory value" value={formatMoney(summary?.totalInventoryValue)} isLoading={report.isLoading} restricted={!report.isLoading && summary?.totalInventoryValue === undefined} />
-            <MetricCard label="On this page" value={formatCount(filtered.length)} hint={search || statusFilter ? "After filters" : undefined} isLoading={inventory.isLoading} />
           </section>
 
           <FilterBar
@@ -124,13 +137,29 @@ export function AdminInventoryPage() {
               />
             }
             columns={[
-              { key: "product", header: "Product", primary: true, cell: (row) => <span><span className="block font-medium">{row.product.name}</span><span className="block text-xs text-muted-foreground">{row.product.sku}</span></span> },
+              {
+                key: "product",
+                header: "Product",
+                primary: true,
+                cell: (row) => {
+                  const isBestSeller = Boolean(row.isBestSeller || row.product?.isBestSeller)
+                  return (
+                    <div>
+                      <span className="flex flex-wrap items-center gap-1.5 font-medium">
+                        <span>{row.product.name}</span>
+                        {isBestSeller && <BestSellerBadge />}
+                      </span>
+                      <span className="block text-xs text-muted-foreground">{row.product.sku}</span>
+                    </div>
+                  )
+                },
+              },
               { key: "type", header: "Type", cell: (row) => <span className="text-muted-foreground">{panelLineForSku(row.product.sku)}</span> },
               { key: "location", header: "Location", cell: (row) => <span className="text-muted-foreground">{row.warehouseLocation ?? "—"}</span> },
               { key: "status", header: "Status", cell: (row) => { const status = getStockStatus(row); return <StatusBadge status={status} label={STOCK_STATUS_LABELS[status]} /> } },
               { key: "quantity", header: "On hand", numeric: true, cell: (row) => formatCount(row.quantity) },
-              { key: "reserved", header: "Reserved", numeric: true, secondary: true, cell: (row) => formatCount(row.reservedQty) },
               { key: "available", header: "Available", numeric: true, cell: (row) => <span className="font-medium">{formatCount(availableStock(row))}</span> },
+              { key: "reserved", header: "Reserve Stock", numeric: true, secondary: true, cell: (row) => formatCount(row.reservedQty) },
               { key: "reorder", header: "Reorder Threshold", numeric: true, secondary: true, cell: (row) => formatCount(row.reorderLevel) },
               { key: "restocked", header: "Last restock", secondary: true, cell: (row) => <span className="text-muted-foreground">{formatDate(row.lastRestockedAt)}</span> },
             ]}
@@ -161,6 +190,7 @@ function RecordStockSheet({ open, onClose, onDone }: { open: boolean; onClose: (
   const [productId, setProductId] = useState("")
   const [quantity, setQuantity] = useState("50")
   const [reorderLevel, setReorderLevel] = useState("30")
+  const [reserveStock, setReserveStock] = useState("0")
   const [warehouseLocation, setWarehouseLocation] = useState<string>(WAREHOUSE_LOCATIONS[0])
   const [isSaving, setIsSaving] = useState(false)
   const confirm = useConfirm()
@@ -184,7 +214,8 @@ function RecordStockSheet({ open, onClose, onDone }: { open: boolean; onClose: (
 
   const reset = () => {
     setQuantity("50")
-    setReorderLevel("10")
+    setReorderLevel("30")
+    setReserveStock("0")
     setWarehouseLocation(WAREHOUSE_LOCATIONS[0])
     setProductId("")
   }
@@ -208,7 +239,7 @@ function RecordStockSheet({ open, onClose, onDone }: { open: boolean; onClose: (
 
     const parsedReorder = Number(reorderLevel)
     if (!Number.isInteger(parsedReorder) || parsedReorder < 0) {
-      toast.error("Reorder level must be a non-negative whole number.")
+      toast.error("Reorder threshold must be a non-negative whole number.")
       return
     }
     if (parsedReorder > STOCK_QUANTITY_MAX) {
@@ -216,13 +247,30 @@ function RecordStockSheet({ open, onClose, onDone }: { open: boolean; onClose: (
       return
     }
 
+    const parsedReserve = Number(reserveStock.trim() === "" ? "0" : reserveStock)
+    if (!Number.isInteger(parsedReserve) || parsedReserve < 0) {
+      toast.error("Reserve stock must be a non-negative whole number.")
+      return
+    }
+    if (parsedReserve > STOCK_QUANTITY_MAX) {
+      toast.error(STOCK_QUANTITY_MESSAGE)
+      return
+    }
+
+    const auto = previewAutoRestock({
+      quantity: parsedQty,
+      reservedQty: parsedReserve,
+      reorderLevel: parsedReorder,
+    })
+
     if (!(await confirm({
       title: "Record this stock?",
       description: "A stock record is submitted for owner approval before it takes effect.",
       details: [
         { label: "Product", value: products.find((p) => p.id === productId)?.name ?? "—" },
-        { label: "Quantity", value: String(parsedQty) },
-        { label: "Reorder level", value: String(parsedReorder) },
+        { label: "On hand / Available", value: auto.restocked ? `${parsedQty} → ${auto.quantity} (Auto-restocked)` : String(parsedQty) },
+        { label: "Reserve Stock", value: auto.restocked ? `${parsedReserve} → ${auto.reservedQty}` : String(parsedReserve) },
+        { label: "Reorder Threshold", value: String(parsedReorder) },
       ],
       confirmLabel: "Submit",
     }))) return
@@ -234,6 +282,7 @@ function RecordStockSheet({ open, onClose, onDone }: { open: boolean; onClose: (
         productId,
         quantity: parsedQty,
         reorderLevel: parsedReorder,
+        reservedQty: parsedReserve,
         warehouseLocation,
       })
 
@@ -283,9 +332,9 @@ function RecordStockSheet({ open, onClose, onDone }: { open: boolean; onClose: (
             )}
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-start">
             <div className="space-y-1.5">
-              <Label htmlFor="stock-initial-qty">Initial physical stock *</Label>
+              <Label htmlFor="stock-initial-qty" className="whitespace-nowrap">Initial stock *</Label>
               <StockQuantityInput
                 id="stock-initial-qty"
                 required
@@ -294,11 +343,19 @@ function RecordStockSheet({ open, onClose, onDone }: { open: boolean; onClose: (
               />
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="stock-reorder-lvl">Reorder threshold</Label>
+              <Label htmlFor="stock-reorder-lvl" className="whitespace-nowrap">Reorder Threshold</Label>
               <StockQuantityInput
                 id="stock-reorder-lvl"
                 value={reorderLevel}
                 onValueChange={setReorderLevel}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="stock-reserve-qty" className="whitespace-nowrap">Reserve Stock</Label>
+              <StockQuantityInput
+                id="stock-reserve-qty"
+                value={reserveStock}
+                onValueChange={setReserveStock}
               />
             </div>
           </div>
@@ -344,17 +401,45 @@ function panelLineForSku(sku: string): string {
 
 function StockAdjustSheet({ record, onClose, onDone }: { record: InventoryRecord | null; onClose: () => void; onDone: () => void }) {
   const [quantity, setQuantity] = useState("1")
+  const [reorderLevel, setReorderLevel] = useState("30")
+  const [reserveStock, setReserveStock] = useState("0")
   const [isSaving, setIsSaving] = useState(false)
   const [isDeleting, setIsDeleting] = useState(false)
   const [showDeleteDialog, setShowDeleteDialog] = useState(false)
   const confirm = useConfirm()
 
-  // Initialize input to current quantity when record is opened
+  // Initialize inputs to current inventory values when record is opened
   useEffect(() => {
     if (record) {
       setQuantity(String(record.quantity))
+      setReorderLevel(String(record.reorderLevel))
+      setReserveStock(String(record.reservedQty))
     }
   }, [record])
+
+  function validateThresholdAndReserve(): { parsedReorder: number; parsedReserve: number } | null {
+    const parsedReorder = Number(reorderLevel.trim() === "" ? "0" : reorderLevel)
+    if (!Number.isInteger(parsedReorder) || parsedReorder < 0) {
+      toast.error("Reorder Threshold must be a non-negative whole number.")
+      return null
+    }
+    if (parsedReorder > STOCK_QUANTITY_MAX) {
+      toast.error(STOCK_QUANTITY_MESSAGE)
+      return null
+    }
+
+    const parsedReserve = Number(reserveStock.trim() === "" ? "0" : reserveStock)
+    if (!Number.isInteger(parsedReserve) || parsedReserve < 0) {
+      toast.error("Reserve Stock must be a non-negative whole number.")
+      return null
+    }
+    if (parsedReserve > STOCK_QUANTITY_MAX) {
+      toast.error(STOCK_QUANTITY_MESSAGE)
+      return null
+    }
+
+    return { parsedReorder, parsedReserve }
+  }
 
   async function adjust(direction: "add" | "reduce") {
     if (!record) return
@@ -367,20 +452,41 @@ function StockAdjustSheet({ record, onClose, onDone }: { record: InventoryRecord
       toast.error(direction === "add" && parsed <= STOCK_QUANTITY_MAX ? `Adding ${parsed} would bring on-hand stock to ${record.quantity + parsed}. ${STOCK_QUANTITY_MESSAGE}` : STOCK_QUANTITY_MESSAGE)
       return
     }
+    const extra = validateThresholdAndReserve()
+    if (!extra) return
+
+    const proposedOnHand = direction === "add" ? record.quantity + parsed : Math.max(0, record.quantity - parsed)
+    const auto = previewAutoRestock({
+      quantity: proposedOnHand,
+      reservedQty: extra.parsedReserve,
+      reorderLevel: extra.parsedReorder,
+    })
+
     if (!(await confirm({
       title: direction === "add" ? `Add ${parsed} unit(s) of stock?` : `Reduce stock by ${parsed} unit(s)?`,
       description: "The change is sent to the owner for approval before the stock changes.",
       details: [
         { label: "Product", value: record.product.name },
         { label: "On hand now", value: String(record.quantity) },
-        { label: "After approval", value: String(direction === "add" ? record.quantity + parsed : Math.max(0, record.quantity - parsed)) },
+        {
+          label: "After approval",
+          value: auto.restocked
+            ? `${proposedOnHand} → ${auto.quantity} (Auto-restocked +${auto.transferredFromReserve} from Reserve Stock)`
+            : String(proposedOnHand),
+        },
+        {
+          label: "Reserve Stock",
+          value: auto.restocked ? `${extra.parsedReserve} → ${auto.reservedQty}` : String(extra.parsedReserve),
+        },
+        { label: "Reorder Threshold", value: String(extra.parsedReorder) },
       ],
       confirmLabel: "Submit Request",
     }))) return
     setIsSaving(true)
     try {
-      if (direction === "add") await addStock(record.productId, parsed)
-      else await reduceStock(record.productId, parsed)
+      const options = { reorderLevel: extra.parsedReorder, reservedQty: extra.parsedReserve }
+      if (direction === "add") await addStock(record.productId, parsed, options)
+      else await reduceStock(record.productId, parsed, options)
       toast.success("Change request submitted for owner approval", {
         description: `Request to ${direction === "add" ? "add" : "reduce"} ${parsed} unit(s) for "${record.product.name}" has been sent for owner review.`,
       })
@@ -394,7 +500,7 @@ function StockAdjustSheet({ record, onClose, onDone }: { record: InventoryRecord
 
   async function handleSetStock() {
     if (!record) return
-    const parsed = Number(quantity)
+    const parsed = Number(quantity.trim() === "" ? "0" : quantity)
     if (!Number.isInteger(parsed) || parsed < 0) {
       toast.error("Enter a non-negative whole number (0 or greater).")
       return
@@ -403,24 +509,44 @@ function StockAdjustSheet({ record, onClose, onDone }: { record: InventoryRecord
       toast.error(STOCK_QUANTITY_MESSAGE)
       return
     }
-    if (parsed < record.reservedQty) {
-      toast.error(`Cannot set stock below reserved quantity (${record.reservedQty}).`)
-      return
-    }
+    const extra = validateThresholdAndReserve()
+    if (!extra) return
+
+    const auto = previewAutoRestock({
+      quantity: parsed,
+      reservedQty: extra.parsedReserve,
+      reorderLevel: extra.parsedReorder,
+    })
+
     if (!(await confirm({
-      title: `Set on-hand stock to ${parsed}?`,
+      title: `Save inventory adjustment for ${record.product.name}?`,
       description: "The change is sent to the owner for approval before the stock changes.",
       details: [
         { label: "Product", value: record.product.name },
-        { label: "Stock", value: `${record.quantity} → ${parsed}` },
+        {
+          label: "On hand / Available",
+          value: auto.restocked
+            ? `${record.quantity} → ${parsed} → ${auto.quantity} (Auto-restocked +${auto.transferredFromReserve} from Reserve Stock)`
+            : `${record.quantity} → ${parsed}`,
+        },
+        {
+          label: "Reserve Stock",
+          value: auto.restocked
+            ? `${record.reservedQty} → ${extra.parsedReserve} → ${auto.reservedQty}`
+            : `${record.reservedQty} → ${extra.parsedReserve}`,
+        },
+        { label: "Reorder Threshold", value: `${record.reorderLevel} → ${extra.parsedReorder}` },
       ],
       confirmLabel: "Submit Request",
     }))) return
     setIsSaving(true)
     try {
-      await adjustStock(record.productId, parsed)
+      await adjustStock(record.productId, parsed, {
+        reorderLevel: extra.parsedReorder,
+        reservedQty: extra.parsedReserve,
+      })
       toast.success("Change request submitted for owner approval", {
-        description: `Request to set on-hand stock from ${record.quantity} to ${parsed} for "${record.product.name}" has been sent for owner review.`,
+        description: `Inventory adjustment request for "${record.product.name}" has been sent for owner review.`,
       })
       onDone()
     } catch (error) {
@@ -448,31 +574,86 @@ function StockAdjustSheet({ record, onClose, onDone }: { record: InventoryRecord
     }
   }
 
+  const parsedPreviewQty = Number.isInteger(Number(quantity)) && Number(quantity) >= 0 ? Number(quantity) : (record?.quantity ?? 0)
+  const parsedPreviewReorder = Number.isInteger(Number(reorderLevel)) && Number(reorderLevel) >= 0 ? Number(reorderLevel) : (record?.reorderLevel ?? 30)
+  const parsedPreviewReserve = Number.isInteger(Number(reserveStock)) && Number(reserveStock) >= 0 ? Number(reserveStock) : (record?.reservedQty ?? 0)
+  const livePreview = previewAutoRestock({
+    quantity: parsedPreviewQty,
+    reservedQty: parsedPreviewReserve,
+    reorderLevel: parsedPreviewReorder,
+  })
+  const isAtOrBelowThreshold = parsedPreviewQty <= parsedPreviewReorder
+
   return (
     <>
       <Sheet open={Boolean(record)} onOpenChange={(open) => { if (!open) onClose() }}>
-        <SheetContent className="admin-surface w-full sm:max-w-md">
+        <SheetContent className="admin-surface w-full sm:max-w-md overflow-y-auto">
           <SheetHeader>
             <SheetTitle>Adjust stock</SheetTitle>
             <SheetDescription>{record ? `${record.product.name} · ${record.product.sku}` : ""}</SheetDescription>
           </SheetHeader>
           {record && (
             <div className="space-y-5 px-4 pb-6">
-              <dl className="grid grid-cols-3 gap-3 surface-card p-3 text-sm">
+              <dl className="grid grid-cols-2 sm:grid-cols-4 gap-3 surface-card p-3 text-sm">
                 <div><dt className="text-xs text-muted-foreground">On hand</dt><dd className="mt-0.5 font-medium tabular-nums">{formatCount(record.quantity)}</dd></div>
-                <div><dt className="text-xs text-muted-foreground">Reserved</dt><dd className="mt-0.5 font-medium tabular-nums">{formatCount(record.reservedQty)}</dd></div>
                 <div><dt className="text-xs text-muted-foreground">Available</dt><dd className="mt-0.5 font-medium tabular-nums">{formatCount(availableStock(record))}</dd></div>
+                <div><dt className="text-xs text-muted-foreground">Reserve Stock</dt><dd className="mt-0.5 font-medium tabular-nums">{formatCount(record.reservedQty)}</dd></div>
+                <div><dt className="text-xs text-muted-foreground">Reorder Threshold</dt><dd className="mt-0.5 font-medium tabular-nums">{formatCount(record.reorderLevel)}</dd></div>
               </dl>
 
               <div className="space-y-2">
                 <Label htmlFor="stock-quantity">Stock quantity / Units</Label>
                 <StockQuantityInput id="stock-quantity" value={quantity} onValueChange={setQuantity} disabled={isSaving || isDeleting} />
-                <p className="text-xs text-muted-foreground">Set new target on-hand stock directly, or add/reduce by units. Stock cannot go below reserved quantity.</p>
+                <p className="text-xs text-muted-foreground">Set new target on-hand stock directly, or add/reduce by units.</p>
               </div>
+
+              <div className="grid grid-cols-2 gap-3 items-start">
+                <div className="space-y-1.5">
+                  <Label htmlFor="stock-reorder-threshold" className="whitespace-nowrap">Reorder Threshold</Label>
+                  <StockQuantityInput
+                    id="stock-reorder-threshold"
+                    value={reorderLevel}
+                    onValueChange={setReorderLevel}
+                    disabled={isSaving || isDeleting}
+                  />
+                  <p className="text-[11px] text-muted-foreground">Auto-restock trigger level</p>
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="stock-reserve-safety" className="whitespace-nowrap">Reserve Stock</Label>
+                  <StockQuantityInput
+                    id="stock-reserve-safety"
+                    value={reserveStock}
+                    onValueChange={setReserveStock}
+                    disabled={isSaving || isDeleting}
+                  />
+                  <p className="text-[11px] text-muted-foreground">Safety stock (separate)</p>
+                </div>
+              </div>
+
+              {isAtOrBelowThreshold && (
+                livePreview.restocked ? (
+                  <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300">
+                    <p className="font-medium">Auto-Restock on Low Stock active</p>
+                    <p className="mt-0.5">
+                      Available stock ({formatCount(parsedPreviewQty)}) is at or below Reorder Threshold ({formatCount(parsedPreviewReorder)}).{" "}
+                      <strong>{formatCount(livePreview.transferredFromReserve)} unit(s)</strong> will automatically transfer from Reserve Stock into On hand (resulting in{" "}
+                      <strong>{formatCount(livePreview.quantity)} On hand / Available</strong> and{" "}
+                      <strong>{formatCount(livePreview.reservedQty)} Reserve Stock</strong>) and update Last restock.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="rounded-md border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
+                    <p className="font-medium">Low Stock (Reserve Stock is 0)</p>
+                    <p className="mt-0.5">
+                      Available stock ({formatCount(parsedPreviewQty)}) is at or below Reorder Threshold ({formatCount(parsedPreviewReorder)}) and Reserve Stock is 0. No stock will be added and status will remain Low Stock.
+                    </p>
+                  </div>
+                )
+              )}
 
               <div className="space-y-2">
                 <Button className="w-full" variant="secondary" onClick={() => void handleSetStock()} disabled={isSaving || isDeleting}>
-                  Set On-Hand Stock to {quantity.trim() || "0"}
+                  Set On-Hand Stock to {quantity.trim() || "0"} &amp; Save Settings
                 </Button>
                 <div className="flex gap-2">
                   <Button className="flex-1" variant="outline" onClick={() => void adjust("add")} disabled={isSaving || isDeleting}>
