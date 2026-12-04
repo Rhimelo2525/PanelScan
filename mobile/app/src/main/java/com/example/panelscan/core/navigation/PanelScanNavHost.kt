@@ -47,6 +47,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.example.panelscan.core.auth.GoogleSignIn
 import com.example.panelscan.core.data.ProductCatalog
 import com.example.panelscan.core.design.LocalReducedMotion
 import com.example.panelscan.core.design.PanelScan
@@ -190,6 +191,19 @@ fun PanelScanNavHost(
     // e.g. "Only 3 items are available." when the backend refuses a cart change.
     LaunchedEffect(cartRepository) {
         cartRepository.messages.collect { message -> Toast.makeText(context, message, Toast.LENGTH_LONG).show() }
+    }
+
+    // Completes browser Google OAuth when `MainActivity` receives `panelscan://auth/google?...`.
+    val googleOAuthCallback by GoogleSignIn.pendingCallback.collectAsState()
+    LaunchedEffect(googleOAuthCallback) {
+        val callback = googleOAuthCallback ?: return@LaunchedEffect
+        GoogleSignIn.consumeCallback()
+        authViewModel.handleGoogleOAuthCallback(callback) {
+            val currentRoute = navController.currentBackStackEntry?.destination?.route
+            if (currentRoute == Screen.Login.route || currentRoute == Screen.SignUp.route) {
+                navController.popBackStack()
+            }
+        }
     }
 
     // Photos of measured walls: clean on the phone for the 3D preview, and a

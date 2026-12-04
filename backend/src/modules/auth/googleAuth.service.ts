@@ -23,10 +23,67 @@ interface TicketData {
 export class GoogleAuthService {
   private oauthClient: OAuth2Client | null = null;
   private ticketStore = new Map<string, TicketData>();
+  private redeemedTicketIds = new Map<string, number>();
 
   constructor() {
     // Periodic cleanup of expired exchange tickets (every 60 seconds)
     setInterval(() => this.cleanupExpiredTickets(), 60 * 1000).unref();
+  }
+
+  private getTicketEncryptionKey(): Buffer {
+    return crypto.createHash('sha256').update(`${env.JWT_SECRET}:google-exchange-ticket`).digest();
+  }
+
+  /**
+   * Generates a short-lived HMAC-signed state string for mobile browser OAuth
+   * so mobile redirects survive Android OEM browsers that isolate cookies across
+   * Custom Tabs / browser handoffs. Web OAuth continues to use cookie-matched random states.
+   */
+  generateMobileState(acceptedTerms = false): string {
+    const payload = Buffer.from(
+      JSON.stringify({
+        n: crypto.randomBytes(16).toString('hex'),
+        t: Date.now(),
+        terms: Boolean(acceptedTerms),
+      }),
+    ).toString('base64url');
+    const sig = crypto
+      .createHmac('sha256', `${env.JWT_SECRET}:google-mobile-state`)
+      .update(payload)
+      .digest('base64url');
+    return `m.${payload}.${sig}`;
+  }
+
+  verifyMobileState(state: string): { acceptedTerms: boolean } | null {
+    if (!state.startsWith('m.')) return null;
+    const parts = state.split('.');
+    if (parts.length !== 3) return null;
+    const [, payload, sig] = parts;
+    if (!payload || !sig) return null;
+
+    const expectedSig = crypto
+      .createHmac('sha256', `${env.JWT_SECRET}:google-mobile-state`)
+      .update(payload)
+      .digest('base64url');
+
+    const sigBuf = Buffer.from(sig);
+    const expectedBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+      return null;
+    }
+
+    try {
+      const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+        t?: number;
+        terms?: boolean;
+      };
+      if (typeof parsed.t !== 'number' || Date.now() - parsed.t > 10 * 60 * 1000) {
+        return null;
+      }
+      return { acceptedTerms: Boolean(parsed.terms) };
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -143,40 +200,71 @@ export class GoogleAuthService {
   }
 
   /**
-   * Creates a short-lived (60s) single-use ticket to pass auth session to frontend without exposing tokens in URLs.
+   * Creates a short-lived (120s) opaque AES-256-GCM encrypted ticket so session
+   * tokens are never exposed in URLs and exchange works reliably across stateless
+   * serverless instances (e.g. Vercel). Output is lowercase hex (never a JWT).
    */
   createExchangeTicket(authData: { user: any; token: string; refreshToken: string }): string {
-    const ticket = crypto.randomBytes(32).toString('hex');
-    const expiresAt = Date.now() + 60 * 1000; // 60 seconds TTL
-
-    this.ticketStore.set(ticket, {
-      ...authData,
-      expiresAt,
-    });
-
-    return ticket;
+    const id = crypto.randomBytes(16).toString('hex');
+    const expiresAt = Date.now() + 2 * 60 * 1000; // 2 minutes TTL
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', this.getTicketEncryptionKey(), iv);
+    const plaintext = JSON.stringify({ id, ...authData, expiresAt });
+    const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+    const authTag = cipher.getAuthTag();
+    return Buffer.concat([iv, authTag, encrypted]).toString('hex');
   }
 
   /**
-   * Redeems a one-time exchange ticket, immediately deleting it to prevent replay.
+   * Redeems a one-time exchange ticket, rejecting expired or already-redeemed tickets.
    */
   redeemExchangeTicket(ticket: string): { user: any; token: string; refreshToken: string } {
-    const data = this.ticketStore.get(ticket);
-    if (!data) {
+    const legacyData = this.ticketStore.get(ticket);
+    if (legacyData) {
+      this.ticketStore.delete(ticket);
+      if (Date.now() > legacyData.expiresAt) {
+        throw new AppError('This exchange ticket has expired. Please try signing in again.', 400);
+      }
+      return {
+        user: legacyData.user,
+        token: legacyData.token,
+        refreshToken: legacyData.refreshToken,
+      };
+    }
+
+    if (!/^[0-9a-f]+$/i.test(ticket) || ticket.length < 58 || ticket.length % 2 !== 0) {
       throw new AppError('Invalid or expired exchange ticket. Please try signing in again.', 400);
     }
 
-    // Single-use: delete immediately
-    this.ticketStore.delete(ticket);
+    let parsed: TicketData & { id?: string };
+    try {
+      const raw = Buffer.from(ticket, 'hex');
+      const iv = raw.subarray(0, 12);
+      const authTag = raw.subarray(12, 28);
+      const ciphertext = raw.subarray(28);
+      const decipher = crypto.createDecipheriv('aes-256-gcm', this.getTicketEncryptionKey(), iv);
+      decipher.setAuthTag(authTag);
+      const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+      parsed = JSON.parse(decrypted) as TicketData & { id?: string };
+    } catch {
+      throw new AppError('Invalid or expired exchange ticket. Please try signing in again.', 400);
+    }
 
-    if (Date.now() > data.expiresAt) {
+    if (!parsed.id || this.redeemedTicketIds.has(parsed.id)) {
+      throw new AppError('Invalid or expired exchange ticket. Please try signing in again.', 400);
+    }
+
+    if (typeof parsed.expiresAt !== 'number' || Date.now() > parsed.expiresAt) {
       throw new AppError('This exchange ticket has expired. Please try signing in again.', 400);
     }
 
+    // Single-use: record ticket ID immediately to prevent replay
+    this.redeemedTicketIds.set(parsed.id, parsed.expiresAt);
+
     return {
-      user: data.user,
-      token: data.token,
-      refreshToken: data.refreshToken,
+      user: parsed.user,
+      token: parsed.token,
+      refreshToken: parsed.refreshToken,
     };
   }
 
@@ -185,6 +273,11 @@ export class GoogleAuthService {
     for (const [ticket, data] of this.ticketStore.entries()) {
       if (now > data.expiresAt) {
         this.ticketStore.delete(ticket);
+      }
+    }
+    for (const [id, expiresAt] of this.redeemedTicketIds.entries()) {
+      if (now > expiresAt) {
+        this.redeemedTicketIds.delete(id);
       }
     }
   }

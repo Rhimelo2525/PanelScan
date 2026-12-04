@@ -54,6 +54,13 @@ class AuthRepository(
         result.user.toCustomerUser().also(sessionManager::setCustomerSession)
     }
 
+    /** Exchanges the one-time ticket returned from browser Google OAuth (`panelscan://auth/google?ticket=...`). */
+    suspend fun exchangeGoogleTicket(ticket: String): AuthResult = authCall {
+        val result: LoginResponse = api.post("/auth/google/exchange", GoogleExchangeRequest(ticket))
+        sessionManager.saveTokens(result.token, result.refreshToken)
+        result.user.toCustomerUser().also(sessionManager::setCustomerSession)
+    }
+
     /**
      * Creates the account and signs the customer in, as on the website. The
      * backend emails a 6-digit code; the address is verified later from the
@@ -226,6 +233,9 @@ class AuthRepository(
 
     @Serializable
     private data class GoogleLoginRequest(val credential: String, val acceptedTerms: Boolean?)
+
+    @Serializable
+    private data class GoogleExchangeRequest(val ticket: String)
 
     @Serializable
     private data class RegisterRequest(

@@ -1,6 +1,9 @@
 package com.example.panelscan.core.auth
 
+import android.app.Activity
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
@@ -10,6 +13,9 @@ import androidx.credentials.exceptions.NoCredentialException
 import com.example.panelscan.core.config.IntegrationConfig
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 sealed interface GoogleSignInResult {
     /** A Google ID token for the backend to verify (POST /auth/google). */
@@ -19,12 +25,64 @@ sealed interface GoogleSignInResult {
     data class Error(val message: String) : GoogleSignInResult
 }
 
+/** Result delivered back to the app via `panelscan://auth/google?ticket=...` or `?error=...`. */
+data class GoogleOAuthCallback(
+    val ticket: String? = null,
+    val error: String? = null
+)
+
 /**
- * "Continue with Google" through Android Credential Manager: shows Google's
- * account picker and returns an ID token signed for the backend's OAuth client.
- * [activityContext] must be an Activity, as the picker is shown over it.
+ * "Continue with Google" for the Android app.
+ *
+ * Uses the backend's Google OAuth 2.0 browser flow (`GET /api/auth/google?platform=mobile`)
+ * returning via the `panelscan://auth/google?ticket=...` deep link, so sign-in works
+ * reliably across every Android build and device without depending on APK keystore SHA-1
+ * registration in Google Cloud Console.
  */
 object GoogleSignIn {
+
+    private val _pendingCallback = MutableStateFlow<GoogleOAuthCallback?>(null)
+    val pendingCallback: StateFlow<GoogleOAuthCallback?> = _pendingCallback.asStateFlow()
+
+    /** Opens Google's OAuth sign-in page in the device browser via the PanelScan backend. */
+    fun launchBrowserSignIn(context: Context, acceptedTerms: Boolean = false): Boolean {
+        val baseUrl = IntegrationConfig.apiBaseUrl.trimEnd('/')
+        if (baseUrl.isBlank()) return false
+
+        val uri = Uri.parse("$baseUrl/auth/google").buildUpon()
+            .appendQueryParameter("platform", "mobile")
+            .apply {
+                if (acceptedTerms) appendQueryParameter("acceptedTerms", "true")
+            }
+            .build()
+
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+            if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(intent)
+            true
+        }.getOrDefault(false)
+    }
+
+    /** Captures a `panelscan://auth/google` deep link received by MainActivity. */
+    fun onDeepLinkIntent(intent: Intent?): Boolean {
+        val data = intent?.data ?: return false
+        if (data.scheme != "panelscan" || data.host != "auth") return false
+        val path = data.path.orEmpty()
+        if (!path.startsWith("/google")) return false
+
+        val ticket = data.getQueryParameter("ticket")?.takeIf { it.isNotBlank() }
+        val error = data.getQueryParameter("error")?.takeIf { it.isNotBlank() }
+        if (ticket == null && error == null) return false
+
+        _pendingCallback.value = GoogleOAuthCallback(ticket = ticket, error = error)
+        return true
+    }
+
+    fun consumeCallback() {
+        _pendingCallback.value = null
+    }
 
     suspend fun requestIdToken(activityContext: Context): GoogleSignInResult {
         val clientId = IntegrationConfig.googleWebClientId

@@ -3,8 +3,8 @@ package com.example.panelscan.feature.auth
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.panelscan.core.auth.GoogleOAuthCallback
 import com.example.panelscan.core.auth.GoogleSignIn
-import com.example.panelscan.core.auth.GoogleSignInResult
 import com.example.panelscan.core.session.CustomerSessionState
 import com.example.panelscan.core.validation.AccountRules
 import com.example.panelscan.core.session.CustomerUser
@@ -209,8 +209,9 @@ class AuthViewModel(
     }
 
     /**
-     * "Continue with Google": Google's account picker, then the backend signs the
-     * customer in, creating the account the first time. From the sign-up screen
+     * "Continue with Google": opens Google's OAuth 2.0 sign-in flow in the browser
+     * through the PanelScan backend (`GET /api/auth/google?platform=mobile`) and
+     * returns via `panelscan://auth/google?ticket=...`. From the sign-up screen
      * the Terms box must be ticked first, and that agreement is recorded.
      */
     fun loginWithGoogle(activityContext: Context, fromSignUp: Boolean, onSuccess: () -> Unit) {
@@ -218,23 +219,52 @@ class AuthViewModel(
             _uiState.update { it.copy(errorMessage = "You must agree to the Privacy Policy and Terms & Conditions to register.") }
             return
         }
-        _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+        _uiState.update { it.copy(errorMessage = null) }
 
-        viewModelScope.launch {
-            when (val google = GoogleSignIn.requestIdToken(activityContext)) {
-                is GoogleSignInResult.Token -> {
-                    when (val result = authRepository.loginWithGoogle(google.idToken, acceptedTerms = if (fromSignUp) true else null)) {
-                        is AuthResult.Success -> {
-                            _uiState.update { it.copy(isLoading = false, successUser = result.user) }
-                            onSuccess()
-                        }
-                        is AuthResult.Error -> _uiState.update { it.copy(isLoading = false, errorMessage = result.message) }
-                    }
-                }
-                GoogleSignInResult.Cancelled -> _uiState.update { it.copy(isLoading = false) }
-                is GoogleSignInResult.Error -> _uiState.update { it.copy(isLoading = false, errorMessage = google.message) }
+        val launched = GoogleSignIn.launchBrowserSignIn(activityContext, acceptedTerms = fromSignUp)
+        if (!launched) {
+            _uiState.update {
+                it.copy(
+                    isLoading = false,
+                    errorMessage = "Could not open a browser for Google sign-in. Please sign in with email and password."
+                )
             }
         }
+    }
+
+    /** Completes sign-in when `MainActivity` receives `panelscan://auth/google?ticket=...` or `?error=...`. */
+    fun handleGoogleOAuthCallback(callback: GoogleOAuthCallback, onSuccess: () -> Unit) {
+        val ticket = callback.ticket
+        if (ticket != null) {
+            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+            viewModelScope.launch {
+                when (val result = authRepository.exchangeGoogleTicket(ticket)) {
+                    is AuthResult.Success -> {
+                        _uiState.update { it.copy(isLoading = false, successUser = result.user, errorMessage = null) }
+                        onSuccess()
+                    }
+                    is AuthResult.Error -> {
+                        _uiState.update { it.copy(isLoading = false, errorMessage = result.message) }
+                    }
+                }
+            }
+            return
+        }
+
+        val errorCode = callback.error
+        if (errorCode == "cancelled") {
+            _uiState.update { it.copy(isLoading = false) }
+            return
+        }
+
+        val friendlyMessage = when (errorCode) {
+            "staff_account" -> "Owner and moderator accounts sign in on the admin login page."
+            "deactivated" -> "This account has been deactivated. Please contact support."
+            "disposable_email" -> "Temporary or disposable email addresses are not supported. Please use a permanent email address."
+            "unverified_email" -> "Your Google email address is not verified."
+            else -> "Google sign-in didn't work. Please try again."
+        }
+        _uiState.update { it.copy(isLoading = false, errorMessage = friendlyMessage) }
     }
 
     /**

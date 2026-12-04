@@ -102,6 +102,34 @@ describe('Google Authentication module', () => {
       // Verify tokens are NOT leaked directly in the redirect URL
       expect(response.headers.location).not.toContain('eyJ'); // not a JWT
     });
+
+    it('returns mobile deep-link handoff HTML for platform=mobile and exchanges ticket', async () => {
+      const mobileState = googleAuthService.generateMobileState(true);
+
+      vi.spyOn(googleAuthService, 'exchangeCodeAndVerify').mockResolvedValue({
+        sub: 'google-sub-mobile-handoff',
+        email: 'mobile.google@panelscan.test',
+        emailVerified: true,
+        firstName: 'Mobile',
+        lastName: 'User',
+      });
+
+      const callbackRes = await request(app).get(
+        `/api/auth/google/callback?code=valid-mobile-code&state=${encodeURIComponent(mobileState)}`,
+      );
+
+      expect(callbackRes.status).toBe(200);
+      expect(callbackRes.headers['content-type']).toMatch(/text\/html/i);
+      const match = callbackRes.text.match(/panelscan:\/\/auth\/google\?ticket=([0-9a-f]+)/i);
+      expect(match).not.toBeNull();
+      const ticket = match![1]!;
+
+      const exchangeRes = await request(app).post('/api/auth/google/exchange').send({ ticket });
+      expect(exchangeRes.status).toBe(200);
+      expect(exchangeRes.body.data.user.email).toBe('mobile.google@panelscan.test');
+      expect(typeof exchangeRes.body.data.token).toBe('string');
+      expect(typeof exchangeRes.body.data.refreshToken).toBe('string');
+    });
   });
 
   describe('POST /api/auth/google/exchange (One-time ticket exchange)', () => {
