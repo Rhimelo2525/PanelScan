@@ -5,7 +5,8 @@ import { createNotification } from '../notifications/notification.service';
 import { notifyStaff, notifyStockLevelChanges } from '../notifications/notification.triggers';
 import type { StockChange } from '../notifications/notification.triggers';
 import { AppError } from '../../utils/AppError';
-import { computeAutoRestock } from '../inventory/inventory.constants';
+import { computeAutoRestock, computeEffectiveReorderLevel } from '../inventory/inventory.constants';
+import { getProductSalesMap } from '../inventory/inventory.service';
 import type { CreateOrderInput } from './order.validation';
 import { mirrorOrderToBackup } from './order-backup';
 import { orderInclude } from './order.types';
@@ -255,13 +256,18 @@ export class OrderService {
         },
       });
 
+      const sales = await getProductSalesMap(tx);
       for (const item of inventoryDecrements) {
         const current = await tx.inventory.findUniqueOrThrow({ where: { productId: item.productId } });
         const afterOrderQty = Math.max(0, current.quantity - item.quantity);
+        const effectiveReorderLevel = computeEffectiveReorderLevel(
+          current.reorderLevel,
+          sales.weeklyInDemandProductIds.has(item.productId),
+        );
         const auto = computeAutoRestock({
           quantity: afterOrderQty,
           reservedQty: current.reservedQty,
-          reorderLevel: current.reorderLevel,
+          reorderLevel: effectiveReorderLevel,
         });
         await tx.inventory.update({
           where: { productId: item.productId },

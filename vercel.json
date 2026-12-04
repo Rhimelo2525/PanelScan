@@ -10,7 +10,7 @@
   "redirects": [
     {
       "source": "/app",
-      "destination": "/downloads/PanelScan-v2.2.apk",
+      "destination": "/downloads/PanelScan-v2.3.apk",
       "permanent": false
     }
   ],

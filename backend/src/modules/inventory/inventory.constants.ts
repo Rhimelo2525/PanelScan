@@ -13,6 +13,16 @@ export const STOCK_LOW_THRESHOLD = 50;
 export const STOCK_IN_STOCK_MIN = 51;
 /** Standard batch size pulled from Reserve Stock when On-hand drops to or below Reorder Threshold. */
 export const AUTO_RESTOCK_TRANSFER_QTY = 50;
+/** Rolling weekly window (7 days) used to detect in-demand / top-selling products. */
+export const WEEKLY_DEMAND_WINDOW_DAYS = 7;
+/** Weekly in-demand products automatically scale their effective Reorder Threshold by 2x. */
+export const IN_DEMAND_REORDER_MULTIPLIER = 2;
+
+export function computeEffectiveReorderLevel(baseReorderLevel: number, isWeeklyInDemand: boolean): number {
+  const safeBase = Math.max(0, Math.trunc(baseReorderLevel));
+  if (!isWeeklyInDemand) return safeBase;
+  return Math.min(99_999, safeBase * IN_DEMAND_REORDER_MULTIPLIER);
+}
 
 export type StockTier = 'IN_STOCK' | 'LOW_STOCK' | 'CRITICAL';
 

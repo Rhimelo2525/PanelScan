@@ -6,7 +6,8 @@ import type { NotificationDbClient } from '../notifications/notification.types';
 import { notifyStockLevelChange } from '../notifications/notification.triggers';
 import type { StockChange } from '../notifications/notification.triggers';
 import { AppError } from '../../utils/AppError';
-import { DEFAULT_REORDER_LEVEL, computeAutoRestock } from '../inventory/inventory.constants';
+import { DEFAULT_REORDER_LEVEL, computeAutoRestock, computeEffectiveReorderLevel } from '../inventory/inventory.constants';
+import { getProductSalesMap } from '../inventory/inventory.service';
 import { containsText, searchWords } from '../../utils/searchWhere';
 import { slugify } from '../../utils/slugify';
 import { STOCK_QUANTITY_MAX, STOCK_QUANTITY_MESSAGE } from '../inventory/inventory.validation';
@@ -519,10 +520,16 @@ export class RequestService {
 
       assertStockQuantity(baseQuantity, nextReorderLevel, nextReservedQty);
 
+      const sales = await getProductSalesMap(tx);
+      const effectiveReorderLevel = computeEffectiveReorderLevel(
+        nextReorderLevel,
+        sales.weeklyInDemandProductIds.has(productId),
+      );
+
       const auto = computeAutoRestock({
         quantity: baseQuantity,
         reservedQty: nextReservedQty,
-        reorderLevel: nextReorderLevel,
+        reorderLevel: effectiveReorderLevel,
       });
 
       const shouldUpdateRestockTime = auto.restocked || addedDirectly || auto.quantity > inventory.quantity;
@@ -532,7 +539,7 @@ export class RequestService {
         data: {
           quantity: auto.quantity,
           reservedQty: auto.reservedQty,
-          reorderLevel: auto.reorderLevel,
+          reorderLevel: nextReorderLevel,
           lastRestockedAt: shouldUpdateRestockTime ? new Date() : undefined,
         },
       });

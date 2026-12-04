@@ -106,25 +106,35 @@ describe('Notification triggers', () => {
   });
 
   describe('inventory', () => {
-    it('alerts moderators and the owner once when stock crosses the reorder level (acceptance test 4)', async () => {
+    it('alerts moderators and the owner once when stock crosses into Low Stock (<= 50) and again when crossing into Critical Stock (<= 30) (acceptance test 4)', async () => {
       const customer = await createCustomer();
       const moderator = await createModerator();
       const owner = await createOwner();
-      const product = await createTestProduct({ withInventory: true, quantity: 12, reorderLevel: 10 });
+      const product = await createTestProduct({ withInventory: true, quantity: 52, reorderLevel: 30 });
       const cart = await createTestCart(customer.user.id);
 
-      await addCartItem(cart.id, product.id, 3); // 12 -> 9: crosses the reorder level
+      await addCartItem(cart.id, product.id, 3); // 52 -> 49: crosses into Low Stock (31-50)
       expect((await request(app).post('/api/orders').set('Authorization', `Bearer ${customer.token}`).send({ shippingAddress: VALID_ADDRESS })).status).toBe(201);
 
-      await addCartItem(cart.id, product.id, 1); // 9 -> 8: already low, must not re-alert
+      await addCartItem(cart.id, product.id, 1); // 49 -> 48: already in Low Stock, must not re-alert
       expect((await request(app).post('/api/orders').set('Authorization', `Bearer ${customer.token}`).send({ shippingAddress: VALID_ADDRESS })).status).toBe(201);
 
       for (const staff of [moderator, owner]) {
-        const alerts = await prisma.notification.findMany({ where: { userId: staff.user.id, title: 'Low stock alert' } });
-        expect(alerts).toHaveLength(1);
-        expect(alerts[0]?.message).toContain(product.name);
+        const lowAlerts = await prisma.notification.findMany({ where: { userId: staff.user.id, title: 'Low Stock Warning' } });
+        expect(lowAlerts).toHaveLength(1);
+        expect(lowAlerts[0]?.message).toContain(product.name);
       }
-      expect(await titlesFor(customer.user.id)).not.toContain('Low stock alert');
+
+      await addCartItem(cart.id, product.id, 20); // 48 -> 28: crosses down into Critical Stock (<= 30)
+      expect((await request(app).post('/api/orders').set('Authorization', `Bearer ${customer.token}`).send({ shippingAddress: VALID_ADDRESS })).status).toBe(201);
+
+      for (const staff of [moderator, owner]) {
+        const criticalAlerts = await prisma.notification.findMany({ where: { userId: staff.user.id, title: 'Critical Stock Alert' } });
+        expect(criticalAlerts).toHaveLength(1);
+        expect(criticalAlerts[0]?.message).toContain(product.name);
+      }
+      expect(await titlesFor(customer.user.id)).not.toContain('Low Stock Warning');
+      expect(await titlesFor(customer.user.id)).not.toContain('Critical Stock Alert');
     });
 
     it('alerts staff when an owner-approved change empties a product, and tells carted customers when it is back', async () => {

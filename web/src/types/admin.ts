@@ -203,13 +203,26 @@ export interface InventoryRecord {
   quantity: number
   reservedQty: number
   reorderLevel: number
+  baseReorderLevel?: number
+  isWeeklyInDemand?: boolean
+  weeklyQuantitySold?: number
+  reorderMultiplier?: number
   warehouseLocation: string | null
   lastRestockedAt: string | null
   createdAt: string
   updatedAt: string
   isBestSeller?: boolean
   quantitySold?: number
-  product: { id: string; name: string; sku: string; slug: string; isBestSeller?: boolean; quantitySold?: number }
+  product: {
+    id: string
+    name: string
+    sku: string
+    slug: string
+    isBestSeller?: boolean
+    quantitySold?: number
+    isWeeklyInDemand?: boolean
+    weeklyQuantitySold?: number
+  }
 }
 
 // ----------------------------------------------------------------- projects

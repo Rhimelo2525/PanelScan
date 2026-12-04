@@ -154,13 +154,27 @@ export const notifyStockLevelChange = async ({ productId, previousQuantity }: St
       previousQuantity === null || previousQuantity === undefined ? 'IN_STOCK' : getStockTier(previousQuantity);
     const droppedOrNew = previousQuantity === null || previousQuantity === undefined || quantity < previousQuantity;
 
-    if (droppedOrNew && currentTier === 'CRITICAL' && previousTier !== 'CRITICAL') {
-      const outNote = quantity <= 0 ? '0 units remaining (Out of Stock)' : `${quantity} unit(s) remaining`;
+    if (quantity <= 0 && (previousQuantity === null || previousQuantity === undefined || previousQuantity > 0)) {
+      await notifyStaff({
+        type: NotificationType.SYSTEM,
+        roles: [UserRole.MODERATOR, UserRole.OWNER],
+        title: 'Out of stock',
+        message: `URGENT: ${product.name} (${product.sku}) is now out of stock (0 units remaining, Critical threshold: ≤ ${STOCK_CRITICAL_THRESHOLD}). Immediate restock is required.`,
+        metadata: {
+          productId,
+          quantity,
+          reorderLevel,
+          tier: 'CRITICAL',
+          threshold: STOCK_CRITICAL_THRESHOLD,
+          event: 'OUT_OF_STOCK',
+        },
+      });
+    } else if (droppedOrNew && currentTier === 'CRITICAL' && previousTier !== 'CRITICAL') {
       await notifyStaff({
         type: NotificationType.SYSTEM,
         roles: [UserRole.MODERATOR, UserRole.OWNER],
         title: 'Critical Stock Alert',
-        message: `URGENT: ${product.name} (${product.sku}) has dropped to Critical Stock — ${outNote} (Critical threshold: ≤ ${STOCK_CRITICAL_THRESHOLD}). Immediate restock is required.`,
+        message: `URGENT: ${product.name} (${product.sku}) has dropped to Critical Stock — ${quantity} unit(s) remaining (Critical threshold: ≤ ${STOCK_CRITICAL_THRESHOLD}). Immediate restock is required.`,
         metadata: {
           productId,
           quantity,

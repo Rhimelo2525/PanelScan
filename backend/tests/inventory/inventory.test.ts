@@ -511,10 +511,28 @@ describe('Inventory module', () => {
 
       const listRes = await request(app).get('/api/inventory').set('Authorization', `Bearer ${ownerToken}`);
       expect(listRes.status).toBe(200);
-      const rows = listRes.body.data.inventory as Array<{ productId: string; isBestSeller?: boolean; quantitySold?: number }>;
+      const rows = listRes.body.data.inventory as Array<{
+        productId: string;
+        isBestSeller?: boolean;
+        quantitySold?: number;
+        reorderLevel?: number;
+        baseReorderLevel?: number;
+        isWeeklyInDemand?: boolean;
+        reorderMultiplier?: number;
+      }>;
       expect(rows[0]?.productId).toBe(topSellerProduct.id);
       expect(rows[0]?.isBestSeller).toBe(true);
       expect(rows[0]?.quantitySold).toBe(15);
+      // Weekly top-selling / in-demand product automatically doubles its Reorder Threshold (10 -> 20)
+      expect(rows[0]?.isWeeklyInDemand).toBe(true);
+      expect(rows[0]?.baseReorderLevel).toBe(10);
+      expect(rows[0]?.reorderLevel).toBe(20);
+      expect(rows[0]?.reorderMultiplier).toBe(2);
+
+      const regularRow = rows.find((r) => r.productId === regularProduct.id);
+      expect(regularRow?.isWeeklyInDemand).toBe(false);
+      expect(regularRow?.reorderLevel).toBe(10);
+      expect(regularRow?.reorderMultiplier).toBe(1);
     });
 
     it('sends Low Stock (<= 50) and Critical Stock (<= 30) notifications to both MODERATOR and OWNER without duplicate spam within the same tier', async () => {

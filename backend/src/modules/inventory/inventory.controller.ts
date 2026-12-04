@@ -4,12 +4,12 @@ import type { Request, Response } from 'express';
 import { prisma } from '../../config/database';
 import { AppError } from '../../utils/AppError';
 import { catchAsync } from '../../utils/catchAsync';
-import { DEFAULT_REORDER_LEVEL, computeAutoRestock } from './inventory.constants';
+import { DEFAULT_REORDER_LEVEL, computeAutoRestock, computeEffectiveReorderLevel } from './inventory.constants';
 import { sendSuccess } from '../../utils/response';
 import { requestService } from '../request/request.service';
 import { parseDescription, serializeDescription } from '../request/request.types';
 import type { ChangeRequestPayload } from '../request/request.types';
-import { InventoryService, inventoryService } from './inventory.service';
+import { InventoryService, getProductSalesMap, inventoryService } from './inventory.service';
 import { STOCK_QUANTITY_MAX, STOCK_QUANTITY_MESSAGE } from './inventory.validation';
 
 export class InventoryController {
@@ -179,10 +179,13 @@ export class InventoryController {
       const nextReorderLevel = req.body.reorderLevel !== undefined ? Number(req.body.reorderLevel) : product.inventory.reorderLevel;
       const rawReserve = req.body.reservedQty !== undefined ? req.body.reservedQty : req.body.reserveStock;
       const nextReservedQty = rawReserve !== undefined ? Number(rawReserve) : product.inventory.reservedQty;
+      const sales = await getProductSalesMap();
+      const isWeeklyInDemand = sales.weeklyInDemandProductIds.has(product.id);
+      const effectiveReorderLevel = computeEffectiveReorderLevel(nextReorderLevel, isWeeklyInDemand);
       const auto = computeAutoRestock({
         quantity: proposedStock,
         reservedQty: nextReservedQty,
-        reorderLevel: nextReorderLevel,
+        reorderLevel: effectiveReorderLevel,
       });
 
       const autoNote = auto.restocked ? ` (Auto-restock transfers ${auto.transferredFromReserve} from Reserve Stock → ${auto.quantity} on hand)` : '';
@@ -190,12 +193,16 @@ export class InventoryController {
 
       const currentValues: Record<string, any> = {
         Stock: currentStock,
-        ...(req.body.reorderLevel !== undefined ? { 'Reorder Threshold': product.inventory.reorderLevel } : {}),
+        ...(req.body.reorderLevel !== undefined
+          ? { 'Reorder Threshold': computeEffectiveReorderLevel(product.inventory.reorderLevel, isWeeklyInDemand) }
+          : {}),
         ...(rawReserve !== undefined || auto.restocked ? { 'Reserve Stock': product.inventory.reservedQty } : {}),
       };
       const proposedValues: Record<string, any> = {
         Stock: auto.quantity,
-        ...(req.body.reorderLevel !== undefined ? { 'Reorder Threshold': auto.reorderLevel } : {}),
+        ...(req.body.reorderLevel !== undefined
+          ? { 'Reorder Threshold': isWeeklyInDemand ? `${effectiveReorderLevel} (Base ${nextReorderLevel} × 2 In-Demand)` : nextReorderLevel }
+          : {}),
         ...(rawReserve !== undefined || auto.restocked ? { 'Reserve Stock': auto.reservedQty } : {}),
       };
 
@@ -247,10 +254,13 @@ export class InventoryController {
     const nextReorderLevel = req.body.reorderLevel !== undefined ? Number(req.body.reorderLevel) : inv.reorderLevel;
     const rawReserve = req.body.reservedQty !== undefined ? req.body.reservedQty : req.body.reserveStock;
     const nextReservedQty = rawReserve !== undefined ? Number(rawReserve) : inv.reservedQty;
+    const sales = await getProductSalesMap();
+    const isWeeklyInDemand = sales.weeklyInDemandProductIds.has(inv.productId);
+    const effectiveReorderLevel = computeEffectiveReorderLevel(nextReorderLevel, isWeeklyInDemand);
     const auto = computeAutoRestock({
       quantity: proposedStock,
       reservedQty: nextReservedQty,
-      reorderLevel: nextReorderLevel,
+      reorderLevel: effectiveReorderLevel,
     });
 
     if (req.user?.role === 'MODERATOR') {
@@ -259,12 +269,16 @@ export class InventoryController {
 
       const currentValues: Record<string, any> = {
         Stock: currentStock,
-        ...(req.body.reorderLevel !== undefined ? { 'Reorder Threshold': inv.reorderLevel } : {}),
+        ...(req.body.reorderLevel !== undefined
+          ? { 'Reorder Threshold': computeEffectiveReorderLevel(inv.reorderLevel, isWeeklyInDemand) }
+          : {}),
         ...(rawReserve !== undefined || auto.restocked ? { 'Reserve Stock': inv.reservedQty } : {}),
       };
       const proposedValues: Record<string, any> = {
         Stock: auto.quantity,
-        ...(req.body.reorderLevel !== undefined ? { 'Reorder Threshold': auto.reorderLevel } : {}),
+        ...(req.body.reorderLevel !== undefined
+          ? { 'Reorder Threshold': isWeeklyInDemand ? `${effectiveReorderLevel} (Base ${nextReorderLevel} × 2 In-Demand)` : nextReorderLevel }
+          : {}),
         ...(rawReserve !== undefined || auto.restocked ? { 'Reserve Stock': auto.reservedQty } : {}),
       };
 
@@ -320,11 +334,14 @@ export class InventoryController {
     const nextReorderLevel = req.body.reorderLevel !== undefined ? Number(req.body.reorderLevel) : inv.reorderLevel;
     const rawReserve = req.body.reservedQty !== undefined ? req.body.reservedQty : req.body.reserveStock;
     const nextReservedQty = rawReserve !== undefined ? Number(rawReserve) : inv.reservedQty;
+    const sales = await getProductSalesMap();
+    const isWeeklyInDemand = sales.weeklyInDemandProductIds.has(inv.productId);
+    const effectiveReorderLevel = computeEffectiveReorderLevel(nextReorderLevel, isWeeklyInDemand);
 
     const auto = computeAutoRestock({
       quantity: targetQuantity,
       reservedQty: nextReservedQty,
-      reorderLevel: nextReorderLevel,
+      reorderLevel: effectiveReorderLevel,
     });
 
     if (req.user?.role === 'MODERATOR') {
@@ -334,12 +351,16 @@ export class InventoryController {
 
       const currentValues: Record<string, any> = {
         Stock: currentStock,
-        ...(req.body.reorderLevel !== undefined ? { 'Reorder Threshold': inv.reorderLevel } : {}),
+        ...(req.body.reorderLevel !== undefined
+          ? { 'Reorder Threshold': computeEffectiveReorderLevel(inv.reorderLevel, isWeeklyInDemand) }
+          : {}),
         ...(rawReserve !== undefined || auto.restocked ? { 'Reserve Stock': inv.reservedQty } : {}),
       };
       const proposedValues: Record<string, any> = {
         Stock: auto.quantity,
-        ...(req.body.reorderLevel !== undefined ? { 'Reorder Threshold': auto.reorderLevel } : {}),
+        ...(req.body.reorderLevel !== undefined
+          ? { 'Reorder Threshold': isWeeklyInDemand ? `${effectiveReorderLevel} (Base ${nextReorderLevel} × 2 In-Demand)` : nextReorderLevel }
+          : {}),
         ...(rawReserve !== undefined || auto.restocked ? { 'Reserve Stock': auto.reservedQty } : {}),
       };
 

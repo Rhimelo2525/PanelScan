@@ -160,7 +160,29 @@ export function AdminInventoryPage() {
               { key: "quantity", header: "On hand", numeric: true, cell: (row) => formatCount(row.quantity) },
               { key: "available", header: "Available", numeric: true, cell: (row) => <span className="font-medium">{formatCount(availableStock(row))}</span> },
               { key: "reserved", header: "Reserve Stock", numeric: true, secondary: true, cell: (row) => formatCount(row.reservedQty) },
-              { key: "reorder", header: "Reorder Threshold", numeric: true, secondary: true, cell: (row) => formatCount(row.reorderLevel) },
+              {
+                key: "reorder",
+                header: "Reorder Threshold",
+                numeric: true,
+                secondary: true,
+                cell: (row) => {
+                  const base = row.baseReorderLevel ?? row.reorderLevel
+                  if (row.isWeeklyInDemand) {
+                    return (
+                      <div
+                        className="inline-flex flex-col items-end"
+                        title={`Weekly in-demand item (${formatCount(row.weeklyQuantitySold ?? 0)} sold this week): Base ${formatCount(base)} × 2 = ${formatCount(row.reorderLevel)}`}
+                      >
+                        <span className="font-medium tabular-nums">{formatCount(row.reorderLevel)}</span>
+                        <span className="text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                          ×2 In-Demand ({formatCount(base)})
+                        </span>
+                      </div>
+                    )
+                  }
+                  return formatCount(row.reorderLevel)
+                },
+              },
               { key: "restocked", header: "Last restock", secondary: true, cell: (row) => <span className="text-muted-foreground">{formatDate(row.lastRestockedAt)}</span> },
             ]}
             rowAction={canManageStock ? (row) => <Button variant="outline" size="sm" onClick={() => setAdjusting(row)}>Adjust</Button> : undefined}
@@ -408,14 +430,18 @@ function StockAdjustSheet({ record, onClose, onDone }: { record: InventoryRecord
   const [showDeleteDialog, setShowDeleteDialog] = useState(false)
   const confirm = useConfirm()
 
-  // Initialize inputs to current inventory values when record is opened
+  // Initialize inputs to current inventory values when record is opened.
+  // Reorder Threshold input edits the base threshold so weekly 2x in-demand scaling never compounds.
   useEffect(() => {
     if (record) {
       setQuantity(String(record.quantity))
-      setReorderLevel(String(record.reorderLevel))
+      setReorderLevel(String(record.baseReorderLevel ?? record.reorderLevel))
       setReserveStock(String(record.reservedQty))
     }
   }, [record])
+
+  const demandMultiplier = record?.isWeeklyInDemand ? (record.reorderMultiplier ?? 2) : 1
+  const effectiveThresholdFor = (base: number) => Math.min(STOCK_QUANTITY_MAX, base * demandMultiplier)
 
   function validateThresholdAndReserve(): { parsedReorder: number; parsedReserve: number } | null {
     const parsedReorder = Number(reorderLevel.trim() === "" ? "0" : reorderLevel)
@@ -456,10 +482,11 @@ function StockAdjustSheet({ record, onClose, onDone }: { record: InventoryRecord
     if (!extra) return
 
     const proposedOnHand = direction === "add" ? record.quantity + parsed : Math.max(0, record.quantity - parsed)
+    const effectiveReorder = effectiveThresholdFor(extra.parsedReorder)
     const auto = previewAutoRestock({
       quantity: proposedOnHand,
       reservedQty: extra.parsedReserve,
-      reorderLevel: extra.parsedReorder,
+      reorderLevel: effectiveReorder,
     })
 
     if (!(await confirm({
@@ -478,7 +505,10 @@ function StockAdjustSheet({ record, onClose, onDone }: { record: InventoryRecord
           label: "Reserve Stock",
           value: auto.restocked ? `${extra.parsedReserve} → ${auto.reservedQty}` : String(extra.parsedReserve),
         },
-        { label: "Reorder Threshold", value: String(extra.parsedReorder) },
+        {
+          label: "Reorder Threshold",
+          value: demandMultiplier > 1 ? `${effectiveReorder} (Base ${extra.parsedReorder} × ${demandMultiplier} In-Demand)` : String(extra.parsedReorder),
+        },
       ],
       confirmLabel: "Submit Request",
     }))) return
@@ -512,10 +542,11 @@ function StockAdjustSheet({ record, onClose, onDone }: { record: InventoryRecord
     const extra = validateThresholdAndReserve()
     if (!extra) return
 
+    const effectiveReorder = effectiveThresholdFor(extra.parsedReorder)
     const auto = previewAutoRestock({
       quantity: parsed,
       reservedQty: extra.parsedReserve,
-      reorderLevel: extra.parsedReorder,
+      reorderLevel: effectiveReorder,
     })
 
     if (!(await confirm({
@@ -535,7 +566,12 @@ function StockAdjustSheet({ record, onClose, onDone }: { record: InventoryRecord
             ? `${record.reservedQty} → ${extra.parsedReserve} → ${auto.reservedQty}`
             : `${record.reservedQty} → ${extra.parsedReserve}`,
         },
-        { label: "Reorder Threshold", value: `${record.reorderLevel} → ${extra.parsedReorder}` },
+        {
+          label: "Reorder Threshold",
+          value: demandMultiplier > 1
+            ? `${record.reorderLevel} → ${effectiveReorder} (Base ${extra.parsedReorder} × ${demandMultiplier} In-Demand)`
+            : `${record.reorderLevel} → ${extra.parsedReorder}`,
+        },
       ],
       confirmLabel: "Submit Request",
     }))) return
@@ -575,14 +611,15 @@ function StockAdjustSheet({ record, onClose, onDone }: { record: InventoryRecord
   }
 
   const parsedPreviewQty = Number.isInteger(Number(quantity)) && Number(quantity) >= 0 ? Number(quantity) : (record?.quantity ?? 0)
-  const parsedPreviewReorder = Number.isInteger(Number(reorderLevel)) && Number(reorderLevel) >= 0 ? Number(reorderLevel) : (record?.reorderLevel ?? 30)
+  const parsedPreviewBaseReorder = Number.isInteger(Number(reorderLevel)) && Number(reorderLevel) >= 0 ? Number(reorderLevel) : (record?.baseReorderLevel ?? record?.reorderLevel ?? 30)
+  const parsedPreviewEffectiveReorder = effectiveThresholdFor(parsedPreviewBaseReorder)
   const parsedPreviewReserve = Number.isInteger(Number(reserveStock)) && Number(reserveStock) >= 0 ? Number(reserveStock) : (record?.reservedQty ?? 0)
   const livePreview = previewAutoRestock({
     quantity: parsedPreviewQty,
     reservedQty: parsedPreviewReserve,
-    reorderLevel: parsedPreviewReorder,
+    reorderLevel: parsedPreviewEffectiveReorder,
   })
-  const isAtOrBelowThreshold = parsedPreviewQty <= parsedPreviewReorder
+  const isAtOrBelowThreshold = parsedPreviewQty <= parsedPreviewEffectiveReorder
 
   return (
     <>
@@ -598,7 +635,17 @@ function StockAdjustSheet({ record, onClose, onDone }: { record: InventoryRecord
                 <div><dt className="text-xs text-muted-foreground">On hand</dt><dd className="mt-0.5 font-medium tabular-nums">{formatCount(record.quantity)}</dd></div>
                 <div><dt className="text-xs text-muted-foreground">Available</dt><dd className="mt-0.5 font-medium tabular-nums">{formatCount(availableStock(record))}</dd></div>
                 <div><dt className="text-xs text-muted-foreground">Reserve Stock</dt><dd className="mt-0.5 font-medium tabular-nums">{formatCount(record.reservedQty)}</dd></div>
-                <div><dt className="text-xs text-muted-foreground">Reorder Threshold</dt><dd className="mt-0.5 font-medium tabular-nums">{formatCount(record.reorderLevel)}</dd></div>
+                <div>
+                  <dt className="text-xs text-muted-foreground">Reorder Threshold</dt>
+                  <dd className="mt-0.5 font-medium tabular-nums">
+                    {formatCount(record.reorderLevel)}
+                    {record.isWeeklyInDemand && (
+                      <span className="block text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                        Base {formatCount(record.baseReorderLevel ?? record.reorderLevel)} × 2
+                      </span>
+                    )}
+                  </dd>
+                </div>
               </dl>
 
               <div className="space-y-2">
@@ -616,7 +663,13 @@ function StockAdjustSheet({ record, onClose, onDone }: { record: InventoryRecord
                     onValueChange={setReorderLevel}
                     disabled={isSaving || isDeleting}
                   />
-                  <p className="text-[11px] text-muted-foreground">Auto-restock trigger level</p>
+                  {record.isWeeklyInDemand ? (
+                    <p className="text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                      In-Demand ×2 → Effective: {formatCount(parsedPreviewEffectiveReorder)}
+                    </p>
+                  ) : (
+                    <p className="text-[11px] text-muted-foreground">Auto-restock trigger level</p>
+                  )}
                 </div>
                 <div className="space-y-1.5">
                   <Label htmlFor="stock-reserve-safety" className="whitespace-nowrap">Reserve Stock</Label>
@@ -635,7 +688,7 @@ function StockAdjustSheet({ record, onClose, onDone }: { record: InventoryRecord
                   <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300">
                     <p className="font-medium">Auto-Restock on Low Stock active</p>
                     <p className="mt-0.5">
-                      Available stock ({formatCount(parsedPreviewQty)}) is at or below Reorder Threshold ({formatCount(parsedPreviewReorder)}).{" "}
+                      Available stock ({formatCount(parsedPreviewQty)}) is at or below Reorder Threshold ({formatCount(parsedPreviewEffectiveReorder)}).{" "}
                       <strong>{formatCount(livePreview.transferredFromReserve)} unit(s)</strong> will automatically transfer from Reserve Stock into On hand (resulting in{" "}
                       <strong>{formatCount(livePreview.quantity)} On hand / Available</strong> and{" "}
                       <strong>{formatCount(livePreview.reservedQty)} Reserve Stock</strong>) and update Last restock.
@@ -645,7 +698,7 @@ function StockAdjustSheet({ record, onClose, onDone }: { record: InventoryRecord
                   <div className="rounded-md border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
                     <p className="font-medium">Low Stock (Reserve Stock is 0)</p>
                     <p className="mt-0.5">
-                      Available stock ({formatCount(parsedPreviewQty)}) is at or below Reorder Threshold ({formatCount(parsedPreviewReorder)}) and Reserve Stock is 0. No stock will be added and status will remain Low Stock.
+                      Available stock ({formatCount(parsedPreviewQty)}) is at or below Reorder Threshold ({formatCount(parsedPreviewEffectiveReorder)}) and Reserve Stock is 0. No stock will be added and status will remain Low Stock.
                     </p>
                   </div>
                 )
