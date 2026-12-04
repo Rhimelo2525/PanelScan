@@ -30,7 +30,7 @@ const unreadCount = async (token: string): Promise<number> => {
 /**
  * Role-targeted notification triggers - each `it` corresponds to one of the
  * notification system's acceptance tests.
- */
+  */
 describe('Notification triggers', () => {
   describe('orders', () => {
     it('notifies the customer, every moderator, and the owner when an order is placed (acceptance test 1)', async () => {

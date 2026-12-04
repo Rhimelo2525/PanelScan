@@ -766,10 +766,12 @@ private fun buildSurfaceNode(
     showJoints: Boolean,
     isInspectionMode: Boolean,
     withBacking: Boolean = true,
-    /** View-only copies beside the measured surface, as (column, row) steps of its own size. */
+    /** Copies beside the measured surface, as (column, row) steps of its own size. */
     copies: List<Pair<Int, Int>> = emptyList(),
     /** Centre the whole group (3D view) rather than keep the measured surface in place (photo view). */
-    centreCopies: Boolean = false
+    centreCopies: Boolean = false,
+    /** Exact local 2D corners `[bottomLeft, bottomRight, topRight, topLeft]` from the scanned wall. */
+    quadCorners: List<Pair<Float, Float>>? = null
 ): Node {
     val engine = sceneView.engine
     val materialLoader = sceneView.materialLoader
@@ -814,7 +816,8 @@ private fun buildSurfaceNode(
         val mesh = WallMesh.build(
             totalWidth, totalHeight, panelWidth, panelHeight,
             panel.profile, panel.grooveCount, relief,
-            tileWidth = 0.10f, tileHeight = 0.30f
+            tileWidth = 0.10f, tileHeight = 0.30f,
+            quadCorners = quadCorners
         )
         val roughness = if (panel.textureResource == "gloss_white") 0.25f else 0.6f
         val faceMaterial = if (facePhoto != null) {
@@ -852,26 +855,61 @@ private fun buildSurfaceNode(
             val rowCount = kotlin.math.ceil(totalHeight / panelHeight).toInt().coerceAtLeast(1)
             val colStep = ((columnCount - 1) / 64).coerceAtLeast(1)
             val rowStep = ((rowCount - 1) / 64).coerceAtLeast(1)
+            val validQuad = quadCorners?.takeIf { it.size == 4 }
             for (index in 1 until columnCount step colStep) {
-                val x = -totalWidth / 2f + panelWidth * index
-                if (abs(x) >= totalWidth / 2f) continue
+                val u = (panelWidth * index) / totalWidth
+                if (u <= 0f || u >= 1f) continue
+                val cx: Float
+                val cy: Float
+                val h: Float
+                if (validQuad != null) {
+                    val (bl, br, tr, tl) = validQuad
+                    val bx = bl.first + (br.first - bl.first) * u
+                    val by = bl.second + (br.second - bl.second) * u
+                    val tx = tl.first + (tr.first - tl.first) * u
+                    val ty = tl.second + (tr.second - tl.second) * u
+                    cx = (bx + tx) * 0.5f
+                    cy = (by + ty) * 0.5f
+                    h = abs(ty - by).coerceAtLeast(0.01f)
+                } else {
+                    cx = -totalWidth / 2f + panelWidth * index
+                    cy = 0f
+                    h = totalHeight
+                }
                 tile.addChildNode(
                     CubeNode(
                         engine = engine,
-                        size = Float3(jointThickness, totalHeight, jointDepth),
-                        center = Float3(x, 0f, 0f),
+                        size = Float3(jointThickness, h, jointDepth),
+                        center = Float3(cx, cy, 0f),
                         materialInstance = jointMaterial
                     )
                 )
             }
             for (index in 1 until rowCount step rowStep) {
-                val y = -totalHeight / 2f + panelHeight * index
-                if (abs(y) >= totalHeight / 2f) continue
+                val v = (panelHeight * index) / totalHeight
+                if (v <= 0f || v >= 1f) continue
+                val cx: Float
+                val cy: Float
+                val w: Float
+                if (validQuad != null) {
+                    val (bl, br, tr, tl) = validQuad
+                    val lx = bl.first + (tl.first - bl.first) * v
+                    val ly = bl.second + (tl.second - bl.second) * v
+                    val rx = br.first + (tr.first - br.first) * v
+                    val ry = br.second + (tr.second - br.second) * v
+                    cx = (lx + rx) * 0.5f
+                    cy = (ly + ry) * 0.5f
+                    w = abs(rx - lx).coerceAtLeast(0.01f)
+                } else {
+                    cx = 0f
+                    cy = -totalHeight / 2f + panelHeight * index
+                    w = totalWidth
+                }
                 tile.addChildNode(
                     CubeNode(
                         engine = engine,
-                        size = Float3(totalWidth, jointThickness, jointDepth),
-                        center = Float3(0f, y, 0f),
+                        size = Float3(w, jointThickness, jointDepth),
+                        center = Float3(cx, cy, 0f),
                         materialInstance = jointMaterial
                     )
                 )
@@ -1126,7 +1164,18 @@ private fun buildPhotoScene(
     val measured = project.copy(
         measurement = project.measurement.copy(widthMeters = placement.width.toDouble(), heightMeters = placement.height.toDouble())
     )
-    val wall = buildSurfaceNode(sceneView, measured, panel, facePhoto, textures, showJoints, isInspectionMode = false, withBacking = false, copies = copies)
+    val wall = buildSurfaceNode(
+        sceneView,
+        measured,
+        panel,
+        facePhoto,
+        textures,
+        showJoints,
+        isInspectionMode = false,
+        withBacking = false,
+        copies = copies,
+        quadCorners = placement.quadCorners
+    )
     wall.name = WALL_NODE
     wall.transform = placementTransform(placement, 0f, 0f)
     root.addChildNode(wall)

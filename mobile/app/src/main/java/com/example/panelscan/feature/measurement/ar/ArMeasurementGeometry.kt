@@ -117,6 +117,26 @@ object ArMeasurementGeometry {
     }
 
     /**
+     * Locks a ceiling [plane] so its normal points strictly downward `(0, -1, 0)`, making the
+     * measurement plane perfectly horizontal at [anchorPoint]'s Y elevation so tilted depth
+     * readings or SLAM Y-jitter can never skew or flip a ceiling measurement.
+     */
+    fun horizontalCeilingPlane(
+        plane: PlaneSignature,
+        anchorPoint: WorldPoint3? = null
+    ): PlaneSignature {
+        val center = anchorPoint ?: WorldPoint3(plane.centerX, plane.centerY, plane.centerZ)
+        return PlaneSignature(
+            normalX = 0f,
+            normalY = -1f,
+            normalZ = 0f,
+            centerX = center.x,
+            centerY = center.y,
+            centerZ = center.z
+        )
+    }
+
+    /**
      * Locks a wall [plane] so its normal is strictly horizontal (`normalY = 0`, unit length in XZ),
      * making the measurement plane perfectly vertical. Optionally re-anchors the plane origin to
      * [anchorPoint] (such as Point A) so all measurements remain flush with that wall point.
@@ -316,7 +336,7 @@ object ArMeasurementGeometry {
      * at an angle); a ceiling needs the phone tilted clearly upwards.
      */
     fun classifyViewDirection(surfaceType: SurfaceType, directionY: Float): HitKind {
-        val steep = if (surfaceType == SurfaceType.WALL) 0.85f else 0.35f
+        val steep = if (surfaceType == SurfaceType.WALL) 0.85f else 0.20f
         return when {
             directionY > steep -> HitKind.HorizontalDownward
             directionY < -steep -> HitKind.HorizontalUpward
@@ -593,6 +613,26 @@ object ArMeasurementGeometry {
             val c1 = WorldPoint3(first.x + uMax * uAxis.x, yMin, first.z + uMax * uAxis.z)
             val c2 = WorldPoint3(first.x + uMax * uAxis.x, yMax, first.z + uMax * uAxis.z)
             val c3 = WorldPoint3(first.x + uMin * uAxis.x, yMax, first.z + uMin * uAxis.z)
+            return listOf(c0, c1, c2, c3)
+        }
+
+        // On a horizontal ceiling/floor plane, build the rectangle strictly in XZ at first.y
+        // without comparing Y components (which are ~0 and would otherwise flip/swap randomly
+        // under sub-millimetre ARCore anchor jitter).
+        if (plane != null && abs(plane.normalY) >= 0.5f) {
+            val y = first.y
+            val uDx = second.x - first.x
+            val uDz = second.z - first.z
+            val uAxis = normalised(uDx, 0f, uDz) ?: return emptyList()
+            val toThirdX = third.x - first.x
+            val toThirdZ = third.z - first.z
+            val alongU = toThirdX * uAxis.x + toThirdZ * uAxis.z
+            val vDx = toThirdX - alongU * uAxis.x
+            val vDz = toThirdZ - alongU * uAxis.z
+            val c0 = WorldPoint3(first.x, y, first.z)
+            val c1 = WorldPoint3(first.x + uDx, y, first.z + uDz)
+            val c2 = WorldPoint3(first.x + uDx + vDx, y, first.z + uDz + vDz)
+            val c3 = WorldPoint3(first.x + vDx, y, first.z + vDz)
             return listOf(c0, c1, c2, c3)
         }
 
@@ -1157,5 +1197,93 @@ class WallPlaneStabilizer {
         /** cos(12°) ≈ 0.9781: consecutive candidate frames must agree before switching walls. */
         const val PENDING_AGREE_COS = 0.9781f
         const val PENDING_SEPARATION_M = 0.10f
+    }
+}
+
+/**
+ * Temporal stabilizer for horizontal ceiling detection before Point A is placed.
+ *
+ * Always keeps the ceiling strictly horizontal `(0, -1, 0)` and smooths its elevation `Y`
+ * against depth noise, dark wood reflections, or cove-lip spikes while allowing deliberate
+ * transitions (e.g. stepping from a recessed ceiling onto a lower soffit) after consecutive
+ * agreeing frames.
+ */
+class CeilingPlaneStabilizer {
+    private var currentY: Float? = null
+    private var currentTier: WallSourceTier = WallSourceTier.POINT
+    private var pendingY: Float? = null
+    private var pendingCount: Int = 0
+
+    fun reset() {
+        currentY = null
+        currentTier = WallSourceTier.POINT
+        pendingY = null
+        pendingCount = 0
+    }
+
+    fun update(
+        candidatePoint: WorldPoint3,
+        tier: WallSourceTier
+    ): PlaneSignature {
+        val candY = candidatePoint.y
+        val existingY = currentY
+        if (existingY == null) {
+            currentY = candY
+            currentTier = tier
+            pendingY = null
+            pendingCount = 0
+            return PlaneSignature(0f, -1f, 0f, candidatePoint.x, candY, candidatePoint.z)
+        }
+
+        val deltaY = abs(candY - existingY)
+        if (deltaY <= SAME_CEILING_TOLERANCE_M) {
+            pendingY = null
+            pendingCount = 0
+
+            // Never let a weak single-point hit shift a tracked/depth-confirmed ceiling height.
+            if (tier.rank < currentTier.rank) {
+                return PlaneSignature(0f, -1f, 0f, candidatePoint.x, existingY, candidatePoint.z)
+            }
+            if (tier.rank > currentTier.rank) {
+                currentTier = tier
+            }
+            val nextY = if (deltaY <= HEIGHT_DEADBAND_M && tier != WallSourceTier.TRACKED_PLANE) {
+                existingY
+            } else {
+                val alpha = when (tier) {
+                    WallSourceTier.TRACKED_PLANE -> 0.45f
+                    WallSourceTier.DEPTH_PATCH -> 0.25f
+                    WallSourceTier.POINT -> 0.15f
+                }
+                existingY * (1f - alpha) + candY * alpha
+            }
+            currentY = nextY
+            return PlaneSignature(0f, -1f, 0f, candidatePoint.x, nextY, candidatePoint.z)
+        }
+
+        val requiredFrames = if (tier == WallSourceTier.TRACKED_PLANE && currentTier.rank < tier.rank) 2 else 3
+        val prevPending = pendingY
+        if (prevPending != null && abs(candY - prevPending) <= PENDING_TOLERANCE_M) {
+            pendingCount += 1
+            pendingY = (prevPending + candY) * 0.5f
+        } else {
+            pendingY = candY
+            pendingCount = 1
+        }
+        if (pendingCount >= requiredFrames) {
+            val acceptedY = pendingY ?: candY
+            currentY = acceptedY
+            currentTier = tier
+            pendingY = null
+            pendingCount = 0
+            return PlaneSignature(0f, -1f, 0f, candidatePoint.x, acceptedY, candidatePoint.z)
+        }
+        return PlaneSignature(0f, -1f, 0f, candidatePoint.x, existingY, candidatePoint.z)
+    }
+
+    private companion object {
+        const val SAME_CEILING_TOLERANCE_M = 0.18f
+        const val HEIGHT_DEADBAND_M = 0.015f
+        const val PENDING_TOLERANCE_M = 0.10f
     }
 }

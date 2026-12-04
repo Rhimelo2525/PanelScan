@@ -38,10 +38,13 @@ object WallMesh {
         grooves: Int,
         relief: Float,
         tileWidth: Float,
-        tileHeight: Float
+        tileHeight: Float,
+        /** Optional exact local 2D quad corners `[bottomLeft, bottomRight, topRight, topLeft]` to fill edge-to-edge. */
+        quadCorners: List<Pair<Float, Float>>? = null
     ): Result {
-        val face = Builder()
-        val recess = Builder()
+        val quad = quadCorners?.takeIf { it.size == 4 }
+        val face = Builder(quad)
+        val recess = Builder(quad)
         val safePanelW = panelWidth.takeIf { it.isFinite() && it > 0.02f } ?: 0.25f
         val safePanelH = panelHeight.takeIf { it.isFinite() && it > 0.02f } ?: 2.90f
         val rawColumns = ceil(wallWidth / safePanelW - 1e-4f).toInt().coerceAtLeast(1)
@@ -79,7 +82,7 @@ object WallMesh {
         return Result(face.build(), recess.build())
     }
 
-    private class Builder {
+    private class Builder(private val quad: List<Pair<Float, Float>>? = null) {
         val positions = ArrayList<Float>()
         val normals = ArrayList<Float>()
         val uvs = ArrayList<Float>()
@@ -107,7 +110,23 @@ object WallMesh {
         }
 
         private fun vertex(x: Float, y: Float, z: Float, nx: Float, nz: Float, wallWidth: Float, wallHeight: Float, tileWidth: Float, tileHeight: Float) {
-            positions += listOf(x, y, z)
+            val mappedX: Float
+            val mappedY: Float
+            if (quad != null && wallWidth > 1e-5f && wallHeight > 1e-5f) {
+                val u = ((x + wallWidth / 2f) / wallWidth).coerceIn(0f, 1f)
+                val v = ((y + wallHeight / 2f) / wallHeight).coerceIn(0f, 1f)
+                val (bl, br, tr, tl) = quad
+                val bx = bl.first + (br.first - bl.first) * u
+                val by = bl.second + (br.second - bl.second) * u
+                val tx = tl.first + (tr.first - tl.first) * u
+                val ty = tl.second + (tr.second - tl.second) * u
+                mappedX = bx + (tx - bx) * v
+                mappedY = by + (ty - by) * v
+            } else {
+                mappedX = x
+                mappedY = y
+            }
+            positions += listOf(mappedX, mappedY, z)
             normals += listOf(nx, 0f, nz)
             // Filament puts a photo's bottom row at v = 0, so v grows upwards with the wall.
             uvs += listOf((x + wallWidth / 2f) / tileWidth, (y + wallHeight / 2f) / tileHeight)

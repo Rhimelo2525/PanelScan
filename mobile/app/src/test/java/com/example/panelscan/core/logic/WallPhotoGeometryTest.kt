@@ -119,4 +119,51 @@ class WallPhotoGeometryTest {
         assertVec(Vec(0.35f, 1f, -2f), corners[2])
         assertVec(Vec(0f, 1f, -2f), corners[3])
     }
+
+    @Test
+    fun `3D wall mesh fills all four scanned corners edge-to-edge including adjusted top-right corners`() {
+        // Simulated 0.77 m x 2.33 m scanned wall where top-right was dragged 12 cm wider to the door frame.
+        val bl = Vec(-0.35f, -1.10f, -2.0f)
+        val br = Vec(0.36f, -1.10f, -2.0f)
+        val tr = Vec(0.48f, 1.23f, -2.0f)
+        val tl = Vec(-0.35f, 1.23f, -2.0f)
+        val placement = WallPhotoGeometry.placement(listOf(bl, br, tr, tl))
+
+        assertEquals(4, placement.quadCorners.size)
+        // Reconstructing each local quad corner back into camera space must match the exact 4 scanned corners.
+        listOf(bl, br, tr, tl).zip(placement.quadCorners).forEach { (expected, local) ->
+            val reconstructed = placement.centre + placement.right * local.first + placement.up * local.second
+            assertVec(expected, reconstructed)
+        }
+
+        // Building the fluted 3D panel mesh with quadCorners must reach all 4 scanned corner extents.
+        val mesh = WallMesh.build(
+            wallWidth = placement.width,
+            wallHeight = placement.height,
+            panelWidth = 0.17f,
+            panelHeight = 2.90f,
+            profile = com.example.panelscan.core.model.PanelProfile.FLUTED,
+            grooves = 5,
+            relief = 0.009f,
+            tileWidth = 0.10f,
+            tileHeight = 0.30f,
+            quadCorners = placement.quadCorners
+        )
+        val allX = ArrayList<Float>()
+        val allY = ArrayList<Float>()
+        for (part in listOf(mesh.face, mesh.recess)) {
+            for (i in 0 until part.vertexCount) {
+                allX += part.positions[i * 3]
+                allY += part.positions[i * 3 + 1]
+            }
+        }
+        val expectedMinX = placement.quadCorners.minOf { it.first }
+        val expectedMaxX = placement.quadCorners.maxOf { it.first }
+        val expectedMinY = placement.quadCorners.minOf { it.second }
+        val expectedMaxY = placement.quadCorners.maxOf { it.second }
+        assertEquals(expectedMinX, allX.min(), 1e-4f)
+        assertEquals(expectedMaxX, allX.max(), 1e-4f)
+        assertEquals(expectedMinY, allY.min(), 1e-4f)
+        assertEquals(expectedMaxY, allY.max(), 1e-4f)
+    }
 }

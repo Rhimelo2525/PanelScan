@@ -58,31 +58,63 @@ object WallPhotoGeometry {
 
     /**
      * Where to put the wall mesh (centred, x across, y up, z out) so it lies
-     * on the photo's wall: its centre and axes in camera space. The axes are
-     * mirrored if needed so the panels face the camera.
+     * on the photo's wall: its centre, orthonormal axes in camera space, and the
+     * exact local 2D `(x, y)` coordinates of all 4 scanned corners
+     * `[bottomLeft, bottomRight, topRight, topLeft]` so the 3D panels fill the
+     * scanned wall edge-to-edge even when individual corners were adjusted.
      */
-    class Placement(val centre: Vec, val right: Vec, val up: Vec, val out: Vec, val width: Float, val height: Float)
+    class Placement(
+        val centre: Vec,
+        val right: Vec,
+        val up: Vec,
+        val out: Vec,
+        val width: Float,
+        val height: Float,
+        val quadCorners: List<Pair<Float, Float>> = listOf(
+            -width / 2f to -height / 2f,
+            width / 2f to -height / 2f,
+            width / 2f to height / 2f,
+            -width / 2f to height / 2f
+        )
+    )
 
     fun placement(corners: List<Vec>): Placement {
-        val (bottomLeft, bottomRight, _, topLeft) = corners
-        var origin = bottomLeft
-        var across = bottomRight - bottomLeft
-        val alongUp = topLeft - bottomLeft
-        var out = (across cross alongUp).normalized()
+        val (rawBl, rawBr, rawTr, rawTl) = corners
+        val centre = (rawBl + rawBr + rawTr + rawTl) * 0.25f
+        var avgAcross = ((rawBr - rawBl) + (rawTr - rawTl)) * 0.5f
+        val avgUp = ((rawTl - rawBl) + (rawTr - rawBr)) * 0.5f
+        var out = (avgAcross cross avgUp).normalized()
+
+        var bl = rawBl
+        var br = rawBr
+        var tr = rawTr
+        var tl = rawTl
         // The camera sits at the origin: the face must point back towards it.
-        val centre = bottomLeft + across * 0.5f + alongUp * 0.5f
         if (out dot centre > 0f) {
-            origin = bottomRight
-            across = across * -1f
             out = out * -1f
+            avgAcross = avgAcross * -1f
+            bl = rawBr
+            br = rawBl
+            tr = rawTl
+            tl = rawTr
         }
+
+        val right = avgAcross.normalized()
+        val up = (out cross right).normalized()
+        val localCorners = listOf(bl, br, tr, tl).map { corner ->
+            val rel = corner - centre
+            (rel dot right) to (rel dot up)
+        }
+        val width = ((br - bl).length + (tr - tl).length) * 0.5f
+        val height = ((tl - bl).length + (tr - br).length) * 0.5f
         return Placement(
-            centre = origin + across * 0.5f + alongUp * 0.5f,
-            right = across.normalized(),
-            up = alongUp.normalized(),
+            centre = centre,
+            right = right,
+            up = up,
             out = out,
-            width = across.length,
-            height = alongUp.length
+            width = width,
+            height = height,
+            quadCorners = localCorners
         )
     }
 

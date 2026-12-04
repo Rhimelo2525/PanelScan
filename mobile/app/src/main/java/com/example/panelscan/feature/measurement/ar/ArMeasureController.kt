@@ -193,6 +193,8 @@ class ArMeasureController(
     private var guideNodes = mutableListOf<CubeNode>()
     private val cornerNodes = mutableListOf<SphereNode>()
     private val gridCornerOffsets = mutableListOf<WorldPoint3>()
+    /** Rigid `(dx, 0, dz)` offsets of the 4 ceiling corners relative to `placed[0]` so a completed ceiling box stays rock-steady where placed. */
+    private val lockedCeilingCornerDeltas = mutableListOf<WorldPoint3>()
     private var gridNormal: WorldPoint3? = null
     private var activeCornerIndex: Int? = null
     private var cornerGrabOffsetX = 0f
@@ -225,6 +227,8 @@ class ArMeasureController(
     private var quickLockedSurface: PlaneSignature? = null
     /** Smooths wall normal & depth before Point A is placed so dots never wobble, tilt, or drift sideways. */
     private val wallStabilizer = WallPlaneStabilizer()
+    /** Smooths ceiling elevation Y before Point A is placed and locks ceilings strictly horizontal `(0, -1, 0)`. */
+    private val ceilingStabilizer = CeilingPlaneStabilizer()
     /** Quick measure: recent reticle positions, averaged into the point when the customer taps. */
     private val quickSamples = ArrayDeque<Pair<Long, Float3>>()
     private var transientMessageUntil = 0L
@@ -1210,7 +1214,7 @@ class ArMeasureController(
         val minFacingCos = if (surfaceType == SurfaceType.WALL) {
             ArMeasurementGeometry.MIN_FRONT_WALL_FACING_COS
         } else {
-            0.35f
+            0.15f
         }
         val extentAllowance = if (placed.isEmpty()) 1.25f else 8.0f
         session.getAllTrackables(Plane::class.java).forEach { plane ->
@@ -1680,6 +1684,8 @@ class ArMeasureController(
         quickPlane = null
         quickLockedSurface = null
         wallStabilizer.reset()
+        ceilingStabilizer.reset()
+        lockedCeilingCornerDeltas.clear()
         lastValidHit = null
         lastValidHitAt = 0L
         dropLock()
@@ -1890,6 +1896,8 @@ class ArMeasureController(
         quickPlane = null
         quickLockedSurface = null
         wallStabilizer.reset()
+        ceilingStabilizer.reset()
+        lockedCeilingCornerDeltas.clear()
         quickSamples.clear()
         currentHit = null
         snappedHit = null
@@ -2004,13 +2012,17 @@ class ArMeasureController(
             }
             else -> null
         }
-        val hit = if (rawHit != null && surfaceType == SurfaceType.WALL && placed.isEmpty()) {
+        val hit = if (rawHit != null && placed.isEmpty()) {
             val tier = when {
                 rawHit.plane != null -> WallSourceTier.TRACKED_PLANE
                 rawHit.hit == null -> WallSourceTier.DEPTH_PATCH
                 else -> WallSourceTier.POINT
             }
-            val stabilized = wallStabilizer.update(rawHit.surface, tier, ray)
+            val stabilized = if (surfaceType == SurfaceType.WALL) {
+                wallStabilizer.update(rawHit.surface, tier, ray)
+            } else {
+                ceilingStabilizer.update(rawHit.position.toWorldPoint(), tier)
+            }
             quickLockedSurface = stabilized
             val stabilizedWorld = ArMeasurementGeometry.intersectRayWithPlane(
                 origin,
@@ -2018,7 +2030,8 @@ class ArMeasureController(
                 stabilized,
                 MIN_HIT_DISTANCE_M,
                 MAX_HIT_DISTANCE_M
-            ) ?: ArMeasurementGeometry.projectOntoPlane(rawHit.position.toWorldPoint(), stabilized)
+            )?.takeUnless { surfaceType == SurfaceType.CEILING && it.y <= origin.y + 0.12f }
+                ?: ArMeasurementGeometry.projectOntoPlane(rawHit.position.toWorldPoint(), stabilized)
             val stabilizedDist = ArMeasurementGeometry.distance(origin, stabilizedWorld).toFloat()
             ValidatedHit(
                 hit = rawHit.hit,
@@ -2042,7 +2055,10 @@ class ArMeasureController(
                         fallbackCameraDir = ray
                     )
                 } else {
-                    rawHit.surface
+                    ArMeasurementGeometry.horizontalCeilingPlane(
+                        rawHit.surface,
+                        anchorPoint = placed.firstOrNull()?.position()?.toWorldPoint() ?: rawHit.position.toWorldPoint()
+                    )
                 }
             }
             rawHit
@@ -2105,7 +2121,8 @@ class ArMeasureController(
                 anchorPoint = anchorRef
             )
         } else {
-            hit.surface
+            val anchorRef = placed.firstOrNull()?.position()?.toWorldPoint() ?: rawPosition.toWorldPoint()
+            ArMeasurementGeometry.horizontalCeilingPlane(hit.surface, anchorPoint = anchorRef)
         }
         val constrainedWorld = when {
             surfaceType == SurfaceType.WALL && placed.size == 1 ->
@@ -2128,7 +2145,8 @@ class ArMeasureController(
             val anchorRef = placed.firstOrNull()?.position()?.toWorldPoint() ?: constrainedWorld
             ArMeasurementGeometry.verticalWallPlane(baseSurface, anchorPoint = anchorRef)
         } else {
-            baseSurface.copy(centerX = position.x, centerY = position.y, centerZ = position.z)
+            val anchorRef = placed.firstOrNull()?.position()?.toWorldPoint() ?: constrainedWorld
+            ArMeasurementGeometry.horizontalCeilingPlane(baseSurface, anchorPoint = anchorRef)
         }
         val pose = Pose(
             floatArrayOf(position.x, position.y, position.z),
@@ -2253,7 +2271,7 @@ class ArMeasureController(
         val signature = if (surfaceType == SurfaceType.WALL) {
             ArMeasurementGeometry.verticalWallPlane(rawSignature, anchorPoint = p0, fallbackCameraDir = ray)
         } else {
-            rawSignature
+            ArMeasurementGeometry.horizontalCeilingPlane(rawSignature, anchorPoint = p0)
         }
         quickLockedSurface = signature
         if (surfaceType == SurfaceType.WALL && placed.size >= 2) {
@@ -2304,7 +2322,7 @@ class ArMeasureController(
                 ArMeasurementGeometry.MIN_DIRECT_WALL_FACING_COS
             )
         ) return null
-        if (surfaceType == SurfaceType.CEILING && ray.y < 0.25f) return null
+        if (surfaceType == SurfaceType.CEILING && ray.y < 0.12f) return null
         val point = ArMeasurementGeometry.intersectRayWithPlane(origin, ray, signature, MIN_HIT_DISTANCE_M, MAX_HIT_DISTANCE_M) ?: return null
         if (surfaceType == SurfaceType.CEILING && point.y <= origin.y + 0.12f) return null
         if (surfaceType == SurfaceType.WALL && isBelowTrackedFloor(session, point.y, origin.y)) return null
@@ -2354,22 +2372,27 @@ class ArMeasureController(
         ) ?: depth.fit.centroid
         val distance = ArMeasurementGeometry.distance(origin, point).toFloat()
         if (distance !in MIN_HIT_DISTANCE_M..MAX_HIT_DISTANCE_M) return null
-        val kind = depth.orientation.toHitKind()
-        val confidence = if (depth.matches) HitConfidence.Good else HitConfidence.Mismatched
-        val signature = if (surfaceType == SurfaceType.WALL && depth.matches) {
-            val wallSig = ArMeasurementGeometry.verticalWallPlane(rawSignature, anchorPoint = point, fallbackCameraDir = ray)
-            // Reject oblique corner-straddling depth fits that tilt sharply away from the camera view.
-            if (placed.isEmpty() &&
-                !ArMeasurementGeometry.isPlaneFacingCameraRay(
-                    SurfaceType.WALL,
-                    ray,
-                    wallSig,
-                    ArMeasurementGeometry.MIN_FRONT_WALL_FACING_COS
-                )
-            ) return null
-            wallSig
-        } else {
-            rawSignature
+        val ceilingDepthOk = surfaceType == SurfaceType.CEILING &&
+            depth.fit.normal.y <= -0.80f &&
+            point.y > origin.y + 0.12f
+        val kind = if (ceilingDepthOk) HitKind.HorizontalDownward else depth.orientation.toHitKind()
+        val confidence = if (depth.matches || ceilingDepthOk) HitConfidence.Good else HitConfidence.Mismatched
+        val signature = when {
+            surfaceType == SurfaceType.WALL && depth.matches -> {
+                val wallSig = ArMeasurementGeometry.verticalWallPlane(rawSignature, anchorPoint = point, fallbackCameraDir = ray)
+                // Reject oblique corner-straddling depth fits that tilt sharply away from the camera view.
+                if (placed.isEmpty() &&
+                    !ArMeasurementGeometry.isPlaneFacingCameraRay(
+                        SurfaceType.WALL,
+                        ray,
+                        wallSig,
+                        ArMeasurementGeometry.MIN_FRONT_WALL_FACING_COS
+                    )
+                ) return null
+                wallSig
+            }
+            ceilingDepthOk -> ArMeasurementGeometry.horizontalCeilingPlane(rawSignature, anchorPoint = point)
+            else -> rawSignature
         }
         return ValidatedHit(null, null, Float3(point.x, point.y, point.z), kind, confidence, distance, signature)
     }
@@ -2625,6 +2648,8 @@ class ArMeasureController(
         quickPlane = null
         quickLockedSurface = null
         wallStabilizer.reset()
+        ceilingStabilizer.reset()
+        lockedCeilingCornerDeltas.clear()
         lastValidHit = null
         lastValidHitAt = 0L
         quickSamples.clear()
@@ -2665,6 +2690,7 @@ class ArMeasureController(
             placed.forEach { it.node.isVisible = false }
         } else {
             gridCornerOffsets.clear()
+            lockedCeilingCornerDeltas.clear()
             if (placed.isEmpty()) {
                 gridNormal = null
             }
@@ -2714,6 +2740,11 @@ class ArMeasureController(
     private fun currentGridSurface(): PlaneSignature? {
         if (placed.isEmpty()) return null
         val p0 = placed[0].position().toWorldPoint()
+        if (surfaceType == SurfaceType.CEILING) {
+            val ceiling = PlaneSignature(0f, -1f, 0f, p0.x, p0.y, p0.z)
+            gridNormal = ceiling.normal()
+            return ceiling
+        }
         val fallbackNormal = gridNormal
             ?: (if (quickMode) {
                 quickPlane?.takeIf { it.trackingState == TrackingState.TRACKING }?.let { planeSignature(it).normal() }
@@ -2747,10 +2778,28 @@ class ArMeasureController(
         if (placed.size < 3) return
         gridCornerOffsets.clear()
         repeat(4) { gridCornerOffsets += WorldPoint3(0f, 0f, 0f) }
+        lockedCeilingCornerDeltas.clear()
+        if (surfaceType == SurfaceType.CEILING) {
+            val p0 = placed[0].position().toWorldPoint()
+            val p1 = placed[1].position().toWorldPoint()
+            val p2 = placed[2].position().toWorldPoint()
+            val ceilingSurface = PlaneSignature(0f, -1f, 0f, p0.x, p0.y, p0.z)
+            val initial = ArMeasurementGeometry.initialGridCorners(p0, p1, p2, ceilingSurface)
+            if (initial.size == 4) {
+                initial.forEach { corner ->
+                    lockedCeilingCornerDeltas += WorldPoint3(corner.x - p0.x, 0f, corner.z - p0.z)
+                }
+            }
+        }
     }
 
     private fun liveBaseGridCorners(surface: PlaneSignature?): List<WorldPoint3> {
         val p0 = placed[0].position().toWorldPoint()
+        if (surfaceType == SurfaceType.CEILING && lockedCeilingCornerDeltas.size == 4) {
+            return lockedCeilingCornerDeltas.map { delta ->
+                WorldPoint3(p0.x + delta.x, p0.y, p0.z + delta.z)
+            }
+        }
         val p1 = placed[1].position().toWorldPoint()
         val p2 = placed[2].position().toWorldPoint()
         return ArMeasurementGeometry.initialGridCorners(p0, p1, p2, surface)
@@ -2984,11 +3033,17 @@ class ArMeasureController(
         overlays.forEach { it.isVisible = false }
         view.planeRenderer.isVisible = false
         surfaceDotsNode?.isVisible = false
+        // Capture camera matrices after hiding overlays so the photo pixels and stored wall
+        // corners come from the exact same frame with zero hand-motion shift.
         try {
+            // Let at least 2–3 frames draw with all markers/grid bars hidden before capturing.
+            delay(100)
             val request = CompletableDeferred<CameraMatrices>().also { cameraRequest = it }
             val camera = withTimeoutOrNull(1500) { request.await() } ?: return null
-            // Let the frame drawn without the markers reach the screen before copying it.
-            delay(120)
+            // Read the live grid corners at the exact frame we captured the camera matrices.
+            val latestCorners = currentGridCorners().takeIf { it.size == 4 }
+                ?.map { WallPhotoGeometry.Vec(it.x, it.y, it.z) }
+                ?: corners
             val shot = copyPixels(view) ?: return null
             return withContext(Dispatchers.IO) {
                 val scale = minOf(1f, PHOTO_MAX_SIDE / maxOf(shot.width, shot.height).toFloat())
@@ -2999,7 +3054,7 @@ class ArMeasureController(
                     imageWidth = view.width,
                     imageHeight = view.height,
                     projection = camera.projection.toList(),
-                    corners = corners.flatMap { WallPhotoGeometry.transform(camera.view, it).toList() }
+                    corners = latestCorners.flatMap { WallPhotoGeometry.transform(camera.view, it).toList() }
                 )
             }
         } catch (error: Exception) {
@@ -3059,6 +3114,13 @@ class ArMeasureController(
      */
     private fun updateGuides(previewPoint: Float3? = null) {
         val view = sceneView ?: return
+        // While capturing the clean wall photo, keep all 3D grid bars and corner spheres hidden
+        // so the black measurement grid never gets baked into the background photo.
+        if (dotsHiddenForPhoto) {
+            guideNodes.forEach { it.isVisible = false }
+            cornerNodes.forEach { it.isVisible = false }
+            return
+        }
         if (placed.isEmpty() || (placed.size == 1 && previewPoint == null)) {
             if (guideNodes.isNotEmpty()) clearGuides()
             return
@@ -3304,13 +3366,13 @@ class ArMeasureController(
             return
         }
 
-        // Keep wall dots strictly vertical (normalY = 0) so slight depth pitch noise never tilts
-        // the dot plane forward into the floor or ceiling.
+        // Keep wall dots strictly vertical (normalY = 0) and ceiling dots strictly horizontal
+        // `(0, -1, 0)` so slight depth pitch noise never tilts the dot plane.
         val orientedNormal = if (surfaceType == SurfaceType.WALL) {
             val flatWall = ArMeasurementGeometry.verticalWallPlane(rawSurface, anchorPoint = hit.position.toWorldPoint())
             SurfaceOrientationClassifier.orientTowardsCamera(flatWall.normal(), hit.position.toWorldPoint(), cameraPos)
         } else {
-            rawNormal
+            WorldPoint3(0f, -1f, 0f)
         }
 
         val orientedSignature = PlaneSignature(
@@ -3504,6 +3566,7 @@ class ArMeasureController(
         guideNodes.clear()
         cornerNodes.clear()
         gridCornerOffsets.clear()
+        lockedCeilingCornerDeltas.clear()
         gridNormal = null
         activeCornerIndex = null
         hasCameraMatrices = false
@@ -3513,6 +3576,7 @@ class ArMeasureController(
         quickPlane = null
         quickLockedSurface = null
         wallStabilizer.reset()
+        ceilingStabilizer.reset()
         currentHit = null
         snappedHit = null
         lockedCorner = null

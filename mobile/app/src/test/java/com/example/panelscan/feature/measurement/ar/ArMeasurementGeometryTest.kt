@@ -675,4 +675,50 @@ class ArMeasurementGeometryTest {
         assertEquals(0f, afterTurn.normalY, 1e-4f)
         assertEquals(0f, afterTurn.normalZ, 1e-4f)
     }
+
+    @Test
+    fun `ceiling grid corners stay rock-steady and never flip or swap under Y jitter`() {
+        val ceiling = PlaneSignature(0f, -1f, 0f, 0f, 2.60f, 0f)
+        val p0 = WorldPoint3(0f, 2.60f, 0f)
+        val p1Plus = WorldPoint3(1.73f, 2.601f, 0f)
+        val p2Plus = WorldPoint3(1.73f, 2.602f, -1.86f)
+        val p1Minus = WorldPoint3(1.73f, 2.599f, 0f)
+        val p2Minus = WorldPoint3(1.73f, 2.598f, -1.86f)
+
+        val cornersPlus = ArMeasurementGeometry.initialGridCorners(p0, p1Plus, p2Plus, ceiling)
+        val cornersMinus = ArMeasurementGeometry.initialGridCorners(p0, p1Minus, p2Minus, ceiling)
+        assertEquals(4, cornersPlus.size)
+        assertEquals(4, cornersMinus.size)
+
+        // Both jitter directions produce the exact same 4 corners, all strictly flat at y = 2.60 m.
+        for (i in 0 until 4) {
+            assertEquals(cornersPlus[i].x, cornersMinus[i].x, 1e-5f)
+            assertEquals(2.60f, cornersPlus[i].y, 1e-5f)
+            assertEquals(2.60f, cornersMinus[i].y, 1e-5f)
+            assertEquals(cornersPlus[i].z, cornersMinus[i].z, 1e-5f)
+        }
+        val (w, h) = ArMeasurementGeometry.quadDimensions(cornersPlus)
+        assertEquals(1.73, w, 1e-3)
+        assertEquals(1.86, h, 1e-3)
+    }
+
+    @Test
+    fun `ceiling stabilizer stays horizontal, ignores soffit spikes, and accepts shallow far-ceiling angles`() {
+        assertEquals(HitKind.HorizontalDownward, ArMeasurementGeometry.classifyViewDirection(SurfaceType.CEILING, 0.24f))
+
+        val stabilizer = CeilingPlaneStabilizer()
+        val locked = stabilizer.update(WorldPoint3(0f, 2.60f, -1.5f), WallSourceTier.TRACKED_PLANE)
+        assertEquals(0f, locked.normalX, 1e-5f)
+        assertEquals(-1f, locked.normalY, 1e-5f)
+        assertEquals(0f, locked.normalZ, 1e-5f)
+        assertEquals(2.60f, locked.centerY, 1e-4f)
+
+        // Single-frame 30 cm drop from aiming briefly across a soffit lip is ignored.
+        val afterSpike = stabilizer.update(WorldPoint3(0.2f, 2.30f, -1.5f), WallSourceTier.DEPTH_PATCH)
+        assertEquals(2.60f, afterSpike.centerY, 1e-4f)
+
+        // Weak single-point hit cannot push a tracked ceiling height.
+        val afterWeakPoint = stabilizer.update(WorldPoint3(0.1f, 2.52f, -1.5f), WallSourceTier.POINT)
+        assertEquals(2.60f, afterWeakPoint.centerY, 1e-4f)
+    }
 }

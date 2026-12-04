@@ -96,27 +96,34 @@ class DepthPatchSampler {
         val tolerance = max(0.014f, 0.009f * range)
         val minimum = if (confidence != null) 12 else 20
         val fullResult = RobustDepthGeometry.fit(samples, tolerance, minimum)
-        // When the center reticle is aimed near a wall-floor junction (baseboard) or a vertical
-        // room corner (adjacent wall/pillar), the full 9x9 patch straddles two perpendicular planes
-        // and either fails RANSAC or gets dominated by the adjacent surface. Fall back to the best
-        // sub-patch (upper-center, left-center, or right-center) that cleanly fits a vertical wall
-        // plane passing through the center reticle.
+        // When the center reticle is aimed near a wall-floor junction (baseboard), a vertical
+        // room corner, or a recessed ceiling cove/soffit lip, the full 9x9 patch straddles two
+        // perpendicular planes and either fails RANSAC or gets dominated by the adjacent surface.
+        // Fall back to the cleanest sub-patch passing through the center reticle.
         val result = if (fullResult != null && kotlin.math.abs(fullResult.fit.normal.y) <= 0.70f) {
             fullResult
         } else {
             val subMinimum = max(10, (minimum * 2) / 3)
             val subCandidates = listOf(
                 samples.filter { it.v <= 1f }.map { RobustDepthGeometry.Sample(it.point, it.u, it.v + 1.5f) },
+                samples.filter { it.v >= -1f }.map { RobustDepthGeometry.Sample(it.point, it.u, it.v - 1.5f) },
                 samples.filter { it.u <= 1f }.map { RobustDepthGeometry.Sample(it.point, it.u + 1.5f, it.v) },
                 samples.filter { it.u >= -1f }.map { RobustDepthGeometry.Sample(it.point, it.u - 1.5f, it.v) }
             )
+            // If fullResult already fit a horizontal surface, only override it when a sub-patch
+            // finds a vertical wall at the center reticle (baseboard case). When fullResult failed
+            // completely (straddling a corner or ceiling cove), accept either a clean vertical wall
+            // or a clean horizontal ceiling/surface at the center reticle.
+            val allowHorizontalSub = fullResult == null
             val bestSub = subCandidates.mapNotNull { subSamples ->
                 val candidate = RobustDepthGeometry.fit(subSamples, tolerance, subMinimum) ?: return@mapNotNull null
                 val centerOnPlane = samples.any { s ->
                     kotlin.math.abs(s.u) <= 1f && kotlin.math.abs(s.v) <= 1f &&
                         kotlin.math.abs(s.point.minus(candidate.fit.centroid).dot(candidate.fit.normal)) <= tolerance
                 }
-                if (centerOnPlane && kotlin.math.abs(candidate.fit.normal.y) < 0.35f) candidate else null
+                val ny = kotlin.math.abs(candidate.fit.normal.y)
+                val orientationOk = ny < 0.35f || (allowHorizontalSub && ny > 0.78f)
+                if (centerOnPlane && orientationOk) candidate else null
             }.minByOrNull { it.fit.rmsResidual }
             bestSub ?: fullResult
         }
