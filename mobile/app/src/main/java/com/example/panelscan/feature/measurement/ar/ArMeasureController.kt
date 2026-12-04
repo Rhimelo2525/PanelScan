@@ -87,8 +87,8 @@ import kotlin.math.sqrt
 
 private const val TAG = "ArMeasure"
 
-/** Hit tests run at ~15Hz rather than every frame; the reticle cannot move meaningfully faster. */
-private const val SAMPLE_INTERVAL_MS = 66L
+/** Hit tests run at ~20Hz rather than every frame for faster, snappier wall tracking. */
+private const val SAMPLE_INTERVAL_MS = 50L
 
 /** Consecutive samples required before the reticle flips state, to stop it strobing. */
 private const val VALID_STREAK_TO_ARM = 2
@@ -101,8 +101,8 @@ private const val MAX_HIT_DISTANCE_M = 25.0f
 /** Surface evidence older than this no longer counts as "surface detected". */
 private const val DETECTED_HOLD_MS = 900L
 
-/** Depth samples are reused for this long rather than re-hit-tested every tick. */
-private const val DEPTH_REUSE_MS = 250L
+/** Depth samples are reused briefly (~8Hz) so smooth walls acquire and update quickly. */
+private const val DEPTH_REUSE_MS = 120L
 
 /** A suggestion further than this from the reticle is not what the user is aiming at. */
 private const val CONSIDER_RADIUS_PX = 130f
@@ -223,6 +223,8 @@ class ArMeasureController(
     private var quickPlane: Plane? = null
     /** Quick measure: the 3D surface signature of the detected/locked wall or ceiling, kept across large walls even outside ARCore's initial polygon. */
     private var quickLockedSurface: PlaneSignature? = null
+    /** Smooths wall normal & depth before Point A is placed so dots never wobble, tilt, or drift sideways. */
+    private val wallStabilizer = WallPlaneStabilizer()
     /** Quick measure: recent reticle positions, averaged into the point when the customer taps. */
     private val quickSamples = ArrayDeque<Pair<Long, Float3>>()
     private var transientMessageUntil = 0L
@@ -1204,12 +1206,25 @@ class ArMeasureController(
         val rayDirection = WorldPoint3(direction[0], direction[1], direction[2])
 
         var best: ValidatedHit? = null
+        var bestOutOfBounds = Float.MAX_VALUE
+        val minFacingCos = if (surfaceType == SurfaceType.WALL) {
+            ArMeasurementGeometry.MIN_FRONT_WALL_FACING_COS
+        } else {
+            0.35f
+        }
+        val extentAllowance = if (placed.isEmpty()) 1.25f else 8.0f
         session.getAllTrackables(Plane::class.java).forEach { plane ->
             if (plane.trackingState != TrackingState.TRACKING || plane.subsumedBy != null) return@forEach
             val kind = planeKind(plane, cameraPose.ty())
             if (!matchesSurface(kind)) return@forEach
 
             val signature = planeSignature(plane)
+            // Never extrapolate a perpendicular side wall or grazing corner pillar across the
+            // front wall the camera is actually facing.
+            if (placed.isEmpty() &&
+                !ArMeasurementGeometry.isPlaneFacingCameraRay(surfaceType, rayDirection, signature, minFacingCos)
+            ) return@forEach
+
             val intersection = ArMeasurementGeometry.intersectRayWithPlane(
                 rayOrigin,
                 rayDirection,
@@ -1221,10 +1236,10 @@ class ArMeasureController(
             if (surfaceType == SurfaceType.WALL && isBelowTrackedFloor(session, world[1], cameraPose.ty())) return@forEach
             val distance = ArMeasurementGeometry.distance(rayOrigin, intersection).toFloat()
             val local = plane.centerPose.inverse().transformPoint(world)
-            val extentAllowance = 8.0f
-            if (abs(local[0]) > plane.extentX / 2f + extentAllowance ||
-                abs(local[2]) > plane.extentZ / 2f + extentAllowance
-            ) return@forEach
+            val excessX = max(0f, abs(local[0]) - plane.extentX / 2f)
+            val excessZ = max(0f, abs(local[2]) - plane.extentZ / 2f)
+            if (excessX > extentAllowance || excessZ > extentAllowance) return@forEach
+            val outOfBounds = hypot(excessX, excessZ)
 
             val candidate = ValidatedHit(
                 hit = null,
@@ -1235,7 +1250,13 @@ class ArMeasureController(
                 distance = distance,
                 surface = signature
             )
-            if (best == null || candidate.distance < best!!.distance) best = candidate
+            if (best == null ||
+                outOfBounds + 0.15f < bestOutOfBounds ||
+                (abs(outOfBounds - bestOutOfBounds) <= 0.15f && candidate.distance < best!!.distance)
+            ) {
+                best = candidate
+                bestOutOfBounds = outOfBounds
+            }
         }
         return best
     }
@@ -1658,6 +1679,7 @@ class ArMeasureController(
         surfaceType = type
         quickPlane = null
         quickLockedSurface = null
+        wallStabilizer.reset()
         lastValidHit = null
         lastValidHitAt = 0L
         dropLock()
@@ -1867,6 +1889,7 @@ class ArMeasureController(
         quickMode = enabled
         quickPlane = null
         quickLockedSurface = null
+        wallStabilizer.reset()
         quickSamples.clear()
         currentHit = null
         snappedHit = null
@@ -1912,8 +1935,13 @@ class ArMeasureController(
             it.confidence == HitConfidence.Good &&
                 (surfaceType != SurfaceType.WALL || !isBelowTrackedFloor(session, it.position.y, origin.y))
         }
-        val direct3dHit = quickPlaneHit(frame, view, camPose.ty())
-            ?: session?.let { runCatching { projectCentreRayToTrackedPlane(it, frame) }.getOrNull() }
+        val projectedTracked = session?.let { runCatching { projectCentreRayToTrackedPlane(it, frame) }.getOrNull() }
+            ?.takeUnless { p ->
+                placed.isEmpty() && goodDepth != null &&
+                    goodDepth.distance < p.distance - occlusionTolerance(p.distance)
+            }
+        val direct3dHit = quickPlaneHit(frame, view, camPose.ty(), ray)
+            ?: projectedTracked
             ?: goodDepth
             ?: goodPoint
 
@@ -1965,7 +1993,7 @@ class ArMeasureController(
         // If a reflection or dark spot causes a momentary dropout (< 650 ms) while still aiming
         // at the surface, hold the last valid hit so the reticle does not drop out.
         val directHit = found?.takeIf { it.confidence == HitConfidence.Good }
-        val hit = when {
+        val rawHit = when {
             directHit != null -> {
                 lastValidHit = directHit
                 lastValidHitAt = now
@@ -1976,8 +2004,48 @@ class ArMeasureController(
             }
             else -> null
         }
-        if (hit != null) {
-            quickLockedSurface = hit.surface
+        val hit = if (rawHit != null && surfaceType == SurfaceType.WALL && placed.isEmpty()) {
+            val tier = when {
+                rawHit.plane != null -> WallSourceTier.TRACKED_PLANE
+                rawHit.hit == null -> WallSourceTier.DEPTH_PATCH
+                else -> WallSourceTier.POINT
+            }
+            val stabilized = wallStabilizer.update(rawHit.surface, tier, ray)
+            quickLockedSurface = stabilized
+            val stabilizedWorld = ArMeasurementGeometry.intersectRayWithPlane(
+                origin,
+                ray,
+                stabilized,
+                MIN_HIT_DISTANCE_M,
+                MAX_HIT_DISTANCE_M
+            ) ?: ArMeasurementGeometry.projectOntoPlane(rawHit.position.toWorldPoint(), stabilized)
+            val stabilizedDist = ArMeasurementGeometry.distance(origin, stabilizedWorld).toFloat()
+            ValidatedHit(
+                hit = rawHit.hit,
+                plane = rawHit.plane,
+                position = Float3(stabilizedWorld.x, stabilizedWorld.y, stabilizedWorld.z),
+                kind = rawHit.kind,
+                confidence = rawHit.confidence,
+                distance = stabilizedDist,
+                surface = stabilized.copy(
+                    centerX = stabilizedWorld.x,
+                    centerY = stabilizedWorld.y,
+                    centerZ = stabilizedWorld.z
+                )
+            )
+        } else {
+            if (rawHit != null) {
+                quickLockedSurface = if (surfaceType == SurfaceType.WALL) {
+                    ArMeasurementGeometry.verticalWallPlane(
+                        rawHit.surface,
+                        anchorPoint = rawHit.position.toWorldPoint(),
+                        fallbackCameraDir = ray
+                    )
+                } else {
+                    rawHit.surface
+                }
+            }
+            rawHit
         }
         val wrongKind = if (hit != null) null else definiteWrongKind
         currentHit = hit
@@ -2025,27 +2093,17 @@ class ArMeasureController(
         val rawPosition = steadyQuickPosition(hit.position)
         val baseSurface = if (surfaceType == SurfaceType.WALL) {
             val anchorRef = placed.firstOrNull()?.position()?.toWorldPoint() ?: rawPosition.toWorldPoint()
-            val lockedNormal = gridNormal ?: hit.surface.normal()
-            val initialWall = ArMeasurementGeometry.verticalWallPlane(
+            val lockedNormal = if (placed.size == 1) {
+                // Keep the exact vertical wall plane that quickHitOnPlane + updateGuides drew the
+                // live preview line on so Point B lands flush at the tip of the line with zero jump.
+                hit.surface.normal()
+            } else {
+                gridNormal ?: hit.surface.normal()
+            }
+            ArMeasurementGeometry.verticalWallPlane(
                 PlaneSignature(lockedNormal.x, 0f, lockedNormal.z, anchorRef.x, anchorRef.y, anchorRef.z),
                 anchorPoint = anchorRef
             )
-            // When placing Point B (Width end), refine the vertical wall plane normal from the
-            // 2-point horizontal chord (Point A -> Point B) so a single-point normal error at
-            // Point A cannot tilt the plane closer across a wide (5+ m) wall.
-            if (placed.size == 1) {
-                ArMeasurementGeometry.wallPlaneFromTwoPoints(
-                    anchorA = anchorRef,
-                    secondPoint = rawPosition.toWorldPoint(),
-                    referencePlane = hit.surface
-                ) ?: ArMeasurementGeometry.wallPlaneFromTwoPoints(
-                    anchorA = anchorRef,
-                    secondPoint = rawPosition.toWorldPoint(),
-                    referencePlane = initialWall
-                ) ?: ArMeasurementGeometry.verticalWallPlane(hit.surface, anchorPoint = anchorRef)
-            } else {
-                initialWall
-            }
         } else {
             hit.surface
         }
@@ -2144,19 +2202,31 @@ class ArMeasureController(
                     ?: fallbackRef
                     ?: return null
             }
-            // While aiming at Point B (Width end) on a wall, prefer an active tracked vertical
-            // Plane normal or a 2-point vertical wall plane through (p0 -> direct3dHit) so the
-            // far end of a 5+ m wall uses true 3D depth instead of single-point normal extrapolation.
+            // While aiming at Point B (Width end) on a wall, trust an active tracked vertical
+            // Plane normal; only refine from a 2-point chord when no tracked plane exists and we
+            // have a reliable tracked/depth hit at a wide enough span (>= 0.70 m) within 22° of
+            // the locked plane, so single-point noise near Point A cannot twist the preview line.
             surfaceType == SurfaceType.WALL && p0 != null && placed.size == 1 -> {
                 val baseRef = activePlane?.let { planeSignature(it).copy(centerX = p0.x, centerY = p0.y, centerZ = p0.z) }
                     ?: lockedNormal?.let { PlaneSignature(it.x, 0f, it.z, p0.x, p0.y, p0.z) }
                     ?: quickLockedSurface?.copy(centerX = p0.x, centerY = p0.y, centerZ = p0.z)
-                val twoPoint = direct3dHit?.takeIf { it.confidence == HitConfidence.Good }?.let { direct ->
-                    val hitPos = direct.position.toWorldPoint()
-                    if (!ArMeasurementGeometry.isWallRaycastDepthSpike(origin, ray, baseRef ?: direct.surface, hitPos, p0)) {
-                        ArMeasurementGeometry.wallPlaneFromTwoPoints(p0, hitPos, origin, baseRef ?: direct.surface)
-                    } else null
-                }
+                val twoPoint = if (activePlane == null) {
+                    direct3dHit?.takeIf {
+                        it.confidence == HitConfidence.Good && (it.plane != null || it.hit == null)
+                    }?.let { direct ->
+                        val hitPos = direct.position.toWorldPoint()
+                        if (!ArMeasurementGeometry.isWallRaycastDepthSpike(origin, ray, baseRef ?: direct.surface, hitPos, p0)) {
+                            ArMeasurementGeometry.wallPlaneFromTwoPoints(
+                                anchorA = p0,
+                                secondPoint = hitPos,
+                                cameraOrigin = origin,
+                                referencePlane = baseRef ?: direct.surface,
+                                minSpanMetres = ArMeasurementGeometry.MIN_LIVE_TWO_POINT_WALL_SPAN_M,
+                                minAgreementCos = ArMeasurementGeometry.MIN_LIVE_TWO_POINT_AGREEMENT_COS
+                            )
+                        } else null
+                    }
+                } else null
                 twoPoint ?: baseRef ?: return null
             }
             activePlane != null -> {
@@ -2226,6 +2296,14 @@ class ArMeasureController(
     private fun quickHitOnRememberedSurface(session: Session?, origin: WorldPoint3, ray: WorldPoint3): ValidatedHit? {
         val signature = quickLockedSurface ?: return null
         if (surfaceType == SurfaceType.WALL && (ray.y < -0.85f || ray.y > 0.85f)) return null
+        if (surfaceType == SurfaceType.WALL &&
+            !ArMeasurementGeometry.isPlaneFacingCameraRay(
+                SurfaceType.WALL,
+                ray,
+                signature,
+                ArMeasurementGeometry.MIN_DIRECT_WALL_FACING_COS
+            )
+        ) return null
         if (surfaceType == SurfaceType.CEILING && ray.y < 0.25f) return null
         val point = ArMeasurementGeometry.intersectRayWithPlane(origin, ray, signature, MIN_HIT_DISTANCE_M, MAX_HIT_DISTANCE_M) ?: return null
         if (surfaceType == SurfaceType.CEILING && point.y <= origin.y + 0.12f) return null
@@ -2236,15 +2314,24 @@ class ArMeasureController(
     }
 
     /** Quick measure: an ARCore hit on a tracked plane of the chosen surface, inside its outline. */
-    private fun quickPlaneHit(frame: Frame, view: ARSceneView, cameraY: Float): ValidatedHit? = runCatching {
+    private fun quickPlaneHit(frame: Frame, view: ARSceneView, cameraY: Float, ray: WorldPoint3): ValidatedHit? = runCatching {
         frame.hitTest(view.width / 2f, view.height / 2f).firstNotNullOfOrNull { hit ->
             val plane = hit.trackable as? Plane ?: return@firstNotNullOfOrNull null
             val kind = planeKind(plane, cameraY)
             if (hit.distance !in MIN_HIT_DISTANCE_M..MAX_HIT_DISTANCE_M || plane.trackingState != TrackingState.TRACKING ||
                 !plane.isPoseInPolygon(hit.hitPose) || !matchesSurface(kind)
             ) return@firstNotNullOfOrNull null
+            val sig = planeSignature(plane)
+            if (placed.isEmpty() && surfaceType == SurfaceType.WALL &&
+                !ArMeasurementGeometry.isPlaneFacingCameraRay(
+                    SurfaceType.WALL,
+                    ray,
+                    sig,
+                    ArMeasurementGeometry.MIN_DIRECT_WALL_FACING_COS
+                )
+            ) return@firstNotNullOfOrNull null
             val pose = hit.hitPose
-            ValidatedHit(hit, plane, Float3(pose.tx(), pose.ty(), pose.tz()), kind, HitConfidence.Good, hit.distance, planeSignature(plane))
+            ValidatedHit(hit, plane, Float3(pose.tx(), pose.ty(), pose.tz()), kind, HitConfidence.Good, hit.distance, sig)
         }
     }.getOrNull()
 
@@ -2257,11 +2344,11 @@ class ArMeasureController(
         now: Long
     ): ValidatedHit? {
         val depth = currentDepthSurface(frame, view, origin, now) ?: return null
-        val signature = depth.fit.signature()
+        val rawSignature = depth.fit.signature()
         val point = ArMeasurementGeometry.intersectRayWithPlane(
             origin,
             ray,
-            signature,
+            rawSignature,
             MIN_HIT_DISTANCE_M,
             MAX_HIT_DISTANCE_M
         ) ?: depth.fit.centroid
@@ -2269,6 +2356,21 @@ class ArMeasureController(
         if (distance !in MIN_HIT_DISTANCE_M..MAX_HIT_DISTANCE_M) return null
         val kind = depth.orientation.toHitKind()
         val confidence = if (depth.matches) HitConfidence.Good else HitConfidence.Mismatched
+        val signature = if (surfaceType == SurfaceType.WALL && depth.matches) {
+            val wallSig = ArMeasurementGeometry.verticalWallPlane(rawSignature, anchorPoint = point, fallbackCameraDir = ray)
+            // Reject oblique corner-straddling depth fits that tilt sharply away from the camera view.
+            if (placed.isEmpty() &&
+                !ArMeasurementGeometry.isPlaneFacingCameraRay(
+                    SurfaceType.WALL,
+                    ray,
+                    wallSig,
+                    ArMeasurementGeometry.MIN_FRONT_WALL_FACING_COS
+                )
+            ) return null
+            wallSig
+        } else {
+            rawSignature
+        }
         return ValidatedHit(null, null, Float3(point.x, point.y, point.z), kind, confidence, distance, signature)
     }
 
@@ -2301,6 +2403,8 @@ class ArMeasureController(
             (cx + far) to (cy + far)
         )
         var fallbackMismatch: ValidatedHit? = null
+        var bestNeighborGood: ValidatedHit? = null
+        var bestNeighborPlaneDist = Float.MAX_VALUE
         val remembered = quickLockedSurface
         for ((px, py) in probes) {
             if (px < 0f || px > view.width || py < 0f || py > view.height) continue
@@ -2380,10 +2484,22 @@ class ArMeasureController(
                 distance = distance,
                 surface = surface.copy(centerX = projected.x, centerY = projected.y, centerZ = projected.z)
             )
-            if (confidence == HitConfidence.Good) return@runCatching candidate
-            if (isCentreProbe && fallbackMismatch == null) fallbackMismatch = candidate
+            if (confidence == HitConfidence.Good) {
+                // Accept an immediate center hit, or when no wall is remembered yet. When probing
+                // neighbors with a remembered wall, prefer the neighbor lying closest to that wall
+                // so a foreground molding or corner edge never overrides the wall plane.
+                if (isCentreProbe || remembered == null) return@runCatching candidate
+                val distToWall = ArMeasurementGeometry.distanceToPlane(projected, remembered)
+                if (distToWall <= 0.06f) return@runCatching candidate
+                if (distToWall < bestNeighborPlaneDist) {
+                    bestNeighborPlaneDist = distToWall
+                    bestNeighborGood = candidate
+                }
+            } else if (isCentreProbe && fallbackMismatch == null) {
+                fallbackMismatch = candidate
+            }
         }
-        fallbackMismatch
+        bestNeighborGood ?: fallbackMismatch
     }.getOrNull()
 
     /** Whether [pose] at height [pointY] sits directly inside a tracked horizontal floor plane polygon. */
@@ -2508,6 +2624,7 @@ class ArMeasureController(
         placed.clear()
         quickPlane = null
         quickLockedSurface = null
+        wallStabilizer.reset()
         lastValidHit = null
         lastValidHitAt = 0L
         quickSamples.clear()
@@ -2548,7 +2665,9 @@ class ArMeasureController(
             placed.forEach { it.node.isVisible = false }
         } else {
             gridCornerOffsets.clear()
-            gridNormal = null
+            if (placed.isEmpty()) {
+                gridNormal = null
+            }
             activeCornerIndex = null
             clearCornerNodes()
             placed.forEach { it.node.isVisible = true }
@@ -2947,7 +3066,13 @@ class ArMeasureController(
 
         val segments = mutableListOf<ArMeasurementGeometry.GridSegment>()
         val p0 = placed[0].position()
-        val surface = currentGridSurface()
+        // Use the live active surface during Steps 2–3 so the preview line and rectangle always
+        // match the exact plane where the reticle point sits instead of projecting onto a stale normal.
+        val surface = if (placed.size < 3) {
+            currentHit?.surface ?: quickLockedSurface ?: currentGridSurface()
+        } else {
+            currentGridSurface()
+        }
         when (placed.size) {
             1 -> {
                 val rawTarget = previewPoint!!.toWorldPoint()
@@ -2973,14 +3098,9 @@ class ArMeasureController(
                     )
                     segments += ArMeasurementGeometry.buildFixedGridSegmentsFromCorners(corners)
                 } else {
-                    val targetB = if (surfaceType == SurfaceType.WALL && surface != null) {
-                        ArMeasurementGeometry.constrainWallWidthPoint(p0.toWorldPoint(), p1.toWorldPoint(), surface)
-                    } else {
-                        p1.toWorldPoint()
-                    }
                     segments += ArMeasurementGeometry.GridSegment(
                         from = p0.toWorldPoint(),
-                        to = targetB,
+                        to = p1.toWorldPoint(),
                         isOuterFrame = true
                     )
                 }
@@ -2995,7 +3115,13 @@ class ArMeasureController(
             clearCornerNodes()
         }
 
-        while (guideNodes.size > segments.size) {
+        val visibleSegments = segments.filter { segment ->
+            val from = Float3(segment.from.x, segment.from.y, segment.from.z)
+            val to = Float3(segment.to.x, segment.to.y, segment.to.z)
+            distance(from, to) > 0.01f
+        }
+
+        while (guideNodes.size > visibleSegments.size) {
             // removeAt, not removeLast(): the latter binds to java.util.List#removeLast
             // (API 35) and throws NoSuchMethodError on older devices.
             val extra = guideNodes.removeAt(guideNodes.lastIndex)
@@ -3006,11 +3132,9 @@ class ArMeasureController(
         }
 
         val completed = placed.size >= 3
-        segments.forEachIndexed { index, segment ->
+        visibleSegments.forEachIndexed { index, segment ->
             val from = Float3(segment.from.x, segment.from.y, segment.from.z)
             val to = Float3(segment.to.x, segment.to.y, segment.to.z)
-            val length = distance(from, to)
-            if (length <= 0.01f) return@forEachIndexed
             val color = when {
                 completed && segment.isOuterFrame -> MARKER_HEIGHT
                 completed -> MARKER_GRID_INNER
@@ -3034,6 +3158,7 @@ class ArMeasureController(
 
             val thickness = if (segment.isOuterFrame) OUTER_FRAME_THICKNESS_M else INNER_GRID_THICKNESS_M
             node.transform = segmentTransform(from, to, thickness)
+            node.isVisible = true
         }
     }
 
@@ -3155,8 +3280,13 @@ class ArMeasureController(
             return
         }
         val cameraPos = frame.camera.pose.toWorldPoint()
-        val orientedNormal = SurfaceOrientationClassifier.orientTowardsCamera(
-            hit.surface.normal(),
+        val rawSurface = if (placed.isNotEmpty() && quickMode && quickLockedSurface != null) {
+            quickLockedSurface!!
+        } else {
+            hit.surface
+        }
+        val rawNormal = SurfaceOrientationClassifier.orientTowardsCamera(
+            rawSurface.normal(),
             hit.position.toWorldPoint(),
             cameraPos
         )
@@ -3165,13 +3295,22 @@ class ArMeasureController(
             hitKind = hit.kind,
             confidence = hit.confidence,
             wrongOrientation = wrongOrientation,
-            surfaceNormalY = orientedNormal.y,
+            surfaceNormalY = rawNormal.y,
             hitY = hit.position.y,
             cameraY = cameraPos.y
         )
         if (!allowed) {
             hideSurfaceDots()
             return
+        }
+
+        // Keep wall dots strictly vertical (normalY = 0) so slight depth pitch noise never tilts
+        // the dot plane forward into the floor or ceiling.
+        val orientedNormal = if (surfaceType == SurfaceType.WALL) {
+            val flatWall = ArMeasurementGeometry.verticalWallPlane(rawSurface, anchorPoint = hit.position.toWorldPoint())
+            SurfaceOrientationClassifier.orientTowardsCamera(flatWall.normal(), hit.position.toWorldPoint(), cameraPos)
+        } else {
+            rawNormal
         }
 
         val orientedSignature = PlaneSignature(
@@ -3373,6 +3512,7 @@ class ArMeasureController(
         dotsOriginSurface = null
         quickPlane = null
         quickLockedSurface = null
+        wallStabilizer.reset()
         currentHit = null
         snappedHit = null
         lockedCorner = null
@@ -3567,7 +3707,7 @@ class ArMeasureController(
         /** Hold-through grace window when camera tracking briefly dips on reflections or dark spots. */
         const val TRACKING_GRACE_MS = 1_400L
         /** Hold-through window for the reticle hit across localized glare or shadow patches. */
-        const val HIT_HOLD_GRACE_MS = 650L
+        const val HIT_HOLD_GRACE_MS = 900L
         /** Touch hit radius (in normalised screen height units) for grabbing one of the 4 grid corner handles. */
         const val CORNER_HANDLE_TOUCH_RADIUS = 0.085f
         const val MARKER_POINT_A = 0xFFCE8A5A.toInt()

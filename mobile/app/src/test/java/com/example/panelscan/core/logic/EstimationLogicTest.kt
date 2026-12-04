@@ -148,4 +148,38 @@ class EstimationLogicTest {
         assertEquals(true, mesh.face.vertexCount > 0)
         assertEquals(true, mesh.face.vertexCount < 50_000)
     }
+
+    @Test
+    fun `duplicating panels scales panel quantity, surface area, and estimated cost per copy`() {
+        val fluted = PVCPanel(
+            id = "wpc-fluted",
+            name = "WPC Fluted 6in1",
+            category = "WPC Wall Panel",
+            widthMeters = 0.17,
+            heightMeters = 2.90,
+            textureResource = "natural_pine",
+            pricePerUnit = 330.0
+        )
+        val base = EstimationLogic.calculateEstimation(1.09, 2.33, fluted, 10)
+        assertEquals(7, base.finalQuantity)
+        assertEquals(2310.0, base.estimatedCost!!, 0.01)
+
+        // 0 copies -> unchanged
+        val zeroCopies = EstimationLogic.scaleForDuplicates(base, fluted, 0)
+        assertEquals(base, zeroCopies)
+
+        // 1 duplicate copy -> 2 sets (14 panels, ₱4,620.00, 2x area)
+        val oneCopy = EstimationLogic.scaleForDuplicates(base, fluted, 1)
+        assertEquals(base.baseQuantity * 2, oneCopy.baseQuantity)
+        assertEquals(14, oneCopy.finalQuantity)
+        assertEquals(4620.0, oneCopy.estimatedCost!!, 0.01)
+        assertEquals(base.surfaceArea * 2.0, oneCopy.surfaceArea, 1e-6)
+
+        // 2 duplicate copies -> 3 sets (21 panels, ₱6,930.00, 3x area)
+        val twoCopies = EstimationLogic.scaleForDuplicates(base, fluted, 2)
+        assertEquals(base.baseQuantity * 3, twoCopies.baseQuantity)
+        assertEquals(21, twoCopies.finalQuantity)
+        assertEquals(6930.0, twoCopies.estimatedCost!!, 0.01)
+        assertEquals(base.surfaceArea * 3.0, twoCopies.surfaceArea, 1e-6)
+    }
 }

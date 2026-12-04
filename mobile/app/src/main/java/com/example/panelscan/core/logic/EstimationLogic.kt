@@ -70,6 +70,37 @@ object EstimationLogic {
         )
     }
 
+    /**
+     * Scales a single-section [base] estimation to include [copyCount] duplicated panel sets
+     * added in the 3D / photo wall preview so surface area, panel quantity, and material cost
+     * update automatically with every duplicate added or removed.
+     */
+    fun scaleForDuplicates(
+        base: Estimation,
+        panel: PVCPanel,
+        copyCount: Int
+    ): Estimation {
+        val sections = 1L + copyCount.coerceAtLeast(0).toLong()
+        if (sections == 1L) return base
+
+        val totalBaseQuantity = (base.baseQuantity.toLong() * sections)
+            .coerceAtMost(Int.MAX_VALUE.toLong())
+            .toInt()
+        val totalFinalQuantity = (base.finalQuantity.toLong() * sections)
+            .coerceAtMost(Int.MAX_VALUE.toLong())
+            .toInt()
+        val totalSurfaceArea = base.surfaceArea * sections
+        val totalEstimatedCost = panel.pricePerUnit?.takeIf { it.isFinite() }?.let { it * totalFinalQuantity }
+            ?: base.estimatedCost?.takeIf { it.isFinite() }?.let { it * sections }
+
+        return base.copy(
+            surfaceArea = totalSurfaceArea,
+            baseQuantity = totalBaseQuantity,
+            finalQuantity = totalFinalQuantity,
+            estimatedCost = totalEstimatedCost
+        )
+    }
+
     private fun ceilTolerant(value: Double): Int {
         if (!value.isFinite() || value <= 0.0) return 0
         val c = ceil(value - 1e-9)

@@ -560,4 +560,119 @@ class ArMeasurementGeometryTest {
         assertEquals(5.13, measuredWidth, 1e-3)
         assertEquals(2.18, measuredHeight, 1e-3)
     }
+
+    @Test
+    fun `perpendicular side wall near a room corner is rejected when facing the front wall`() {
+        val cameraLookingAtFrontWall = WorldPoint3(0f, 0f, -1f)
+        val frontWall = PlaneSignature(0f, 0f, 1f, 0f, 1.5f, -2.0f)
+        val sideWall = PlaneSignature(1f, 0f, 0f, -1.0f, 1.5f, -1.2f)
+        val obliqueCornerWall = PlaneSignature(0.866f, 0f, 0.5f, -0.8f, 1.5f, -1.5f) // 60° off
+
+        assertTrue(
+            ArMeasurementGeometry.isPlaneFacingCameraRay(
+                SurfaceType.WALL,
+                cameraLookingAtFrontWall,
+                frontWall
+            )
+        )
+        assertFalse(
+            ArMeasurementGeometry.isPlaneFacingCameraRay(
+                SurfaceType.WALL,
+                cameraLookingAtFrontWall,
+                sideWall
+            )
+        )
+        assertFalse(
+            ArMeasurementGeometry.isPlaneFacingCameraRay(
+                SurfaceType.WALL,
+                cameraLookingAtFrontWall,
+                obliqueCornerWall
+            )
+        )
+    }
+
+    @Test
+    fun `noisy single-point normal near a corner does not tilt an established facing wall plane`() {
+        val point = WorldPoint3(0.2f, 1.5f, -2.0f)
+        val cameraDir = WorldPoint3(0f, 0f, -1f)
+        val establishedFrontWall = WorldPoint3(0f, 0f, 1f)
+        // A noisy 40°-skewed single-pixel normal near a corner or glare must not tilt the wall.
+        val noisyCornerNormal = WorldPoint3(0.6428f, 0f, 0.7660f)
+
+        val stabilized = ArMeasurementGeometry.surfacePlaneSignature(
+            kind = HitKind.VerticalPlane,
+            point = point,
+            cameraDirection = cameraDir,
+            estimatedNormal = noisyCornerNormal,
+            fallbackWallNormal = establishedFrontWall
+        )
+        assertEquals(0f, stabilized.normalX, 1e-4f)
+        assertEquals(0f, stabilized.normalY, 1e-4f)
+        assertEquals(1f, stabilized.normalZ, 1e-4f)
+
+        // If the previous fallback belonged to a perpendicular side wall (normal = (1, 0, 0)),
+        // it must not hijack the new front wall the camera is now facing.
+        val turnedToNewWall = ArMeasurementGeometry.surfacePlaneSignature(
+            kind = HitKind.VerticalPlane,
+            point = point,
+            cameraDirection = cameraDir,
+            estimatedNormal = null,
+            fallbackWallNormal = WorldPoint3(1f, 0f, 0f)
+        )
+        assertEquals(0f, turnedToNewWall.normalX, 1e-4f)
+        assertEquals(0f, turnedToNewWall.normalY, 1e-4f)
+        assertEquals(1f, turnedToNewWall.normalZ, 1e-4f)
+    }
+
+    @Test
+    fun `live two-point preview ignores short-span depth jitter near Point A`() {
+        val cameraOrigin = WorldPoint3(0f, 1.5f, 0f)
+        val pointA = WorldPoint3(0f, 1.8f, -2.0f)
+        val lockedFrontWall = PlaneSignature(0f, 0f, 1f, 0f, 1.8f, -2.0f)
+        // Only 35 cm across with 14 cm depth noise (~22° tilt) — must be rejected during live preview.
+        val jitteryNearB = WorldPoint3(0.35f, 1.8f, -1.86f)
+
+        val rejected = ArMeasurementGeometry.wallPlaneFromTwoPoints(
+            anchorA = pointA,
+            secondPoint = jitteryNearB,
+            cameraOrigin = cameraOrigin,
+            referencePlane = lockedFrontWall,
+            minSpanMetres = ArMeasurementGeometry.MIN_LIVE_TWO_POINT_WALL_SPAN_M,
+            minAgreementCos = ArMeasurementGeometry.MIN_LIVE_TWO_POINT_AGREEMENT_COS
+        )
+        assertNull(rejected)
+    }
+
+    @Test
+    fun `wall plane stabilizer ignores corner spikes, locks tracked planes over noisy points, and switches on real wall turns`() {
+        val stabilizer = WallPlaneStabilizer()
+        val frontRay = WorldPoint3(0f, 0f, -1f)
+        val frontWall = PlaneSignature(0f, 0f, 1f, 0f, 1.5f, -2.0f)
+
+        // 1. Lock onto a tracked vertical front wall.
+        val locked = stabilizer.update(frontWall, WallSourceTier.TRACKED_PLANE, frontRay)
+        assertEquals(0f, locked.normalX, 1e-4f)
+        assertEquals(0f, locked.normalY, 1e-4f)
+        assertEquals(1f, locked.normalZ, 1e-4f)
+
+        // 2. A weaker single feature point tilted 12° must NOT twist the tracked wall normal.
+        val noisyPoint = PlaneSignature(0.2079f, 0f, 0.9781f, 0.1f, 1.5f, -2.02f)
+        val afterNoisyPoint = stabilizer.update(noisyPoint, WallSourceTier.POINT, frontRay)
+        assertEquals(0f, afterNoisyPoint.normalX, 1e-4f)
+        assertEquals(1f, afterNoisyPoint.normalZ, 1e-4f)
+
+        // 3. A single-frame 35° corner/glare spike is ignored; wall remains flat.
+        val spike = PlaneSignature(0.5736f, 0f, 0.8192f, 0.2f, 1.5f, -1.7f)
+        val afterOneSpike = stabilizer.update(spike, WallSourceTier.DEPTH_PATCH, frontRay)
+        assertEquals(0f, afterOneSpike.normalX, 1e-4f)
+        assertEquals(1f, afterOneSpike.normalZ, 1e-4f)
+
+        // 4. Turning the camera 90° to face an adjacent wall switches immediately without lag.
+        val sideRay = WorldPoint3(-1f, 0f, 0f)
+        val sideWall = PlaneSignature(1f, 0f, 0f, -2.0f, 1.5f, 0f)
+        val afterTurn = stabilizer.update(sideWall, WallSourceTier.DEPTH_PATCH, sideRay)
+        assertEquals(1f, afterTurn.normalX, 1e-4f)
+        assertEquals(0f, afterTurn.normalY, 1e-4f)
+        assertEquals(0f, afterTurn.normalZ, 1e-4f)
+    }
 }

@@ -155,7 +155,7 @@ fun Preview3DScreen(
     var cartAdded by remember { mutableStateOf(false) }
     var cartProblem by remember { mutableStateOf<String?>(null) }
     var panMode by remember { mutableStateOf(false) }
-    // View-only copies of the measured panels, as (column, row) steps from it; never in the estimate.
+    // Duplicated copies of the measured panels, as (column, row) steps from it; updates the live estimate, panel count, and cart quantity.
     var copies by remember { mutableStateOf(listOf<Pair<Int, Int>>()) }
     var showDuplicate by remember { mutableStateOf(false) }
 
@@ -190,7 +190,7 @@ fun Preview3DScreen(
     }
 
     // Same waste allowance the customer chose on the estimation result.
-    val estimation = remember(selectedPanel, project) {
+    val baseEstimation = remember(selectedPanel, project) {
         EstimationLogic.calculateEstimation(
             project.measurement.widthMeters,
             project.measurement.heightMeters,
@@ -198,8 +198,49 @@ fun Preview3DScreen(
             project.estimation.wastePercent
         )
     }
-    val layout = remember(selectedPanel, project) {
+    val sectionCount = 1 + copies.size
+    val estimation = remember(baseEstimation, selectedPanel, copies.size) {
+        EstimationLogic.scaleForDuplicates(baseEstimation, selectedPanel, copies.size)
+    }
+    val baseLayout = remember(selectedPanel, project) {
         EstimationLogic.layout(project.measurement.widthMeters, project.measurement.heightMeters, selectedPanel)
+    }
+    val tileSpan = remember(copies) {
+        val tiles = listOf(0 to 0) + copies
+        val across = tiles.maxOf { it.first } - tiles.minOf { it.first } + 1
+        val up = tiles.maxOf { it.second } - tiles.minOf { it.second } + 1
+        across to up
+    }
+    val isRectangularGrid = tileSpan.first * tileSpan.second == sectionCount
+    val coveredMeasurement = remember(project.measurement, tileSpan, isRectangularGrid, sectionCount) {
+        if (copies.isEmpty()) {
+            project.measurement
+        } else if (isRectangularGrid) {
+            project.measurement.copy(
+                widthMeters = project.measurement.widthMeters * tileSpan.first,
+                heightMeters = project.measurement.heightMeters * tileSpan.second
+            )
+        } else {
+            project.measurement
+        }
+    }
+    val measuredSurfaceLabel = remember(project.measurement, coveredMeasurement, isRectangularGrid, sectionCount) {
+        when {
+            sectionCount == 1 -> formatDimensions(project.measurement)
+            isRectangularGrid -> "${formatDimensions(coveredMeasurement)} ($sectionCount sections)"
+            else -> "${formatDimensions(project.measurement)} × $sectionCount sections"
+        }
+    }
+    val layoutLabel = remember(baseLayout, tileSpan, isRectangularGrid, sectionCount) {
+        when {
+            sectionCount == 1 -> "${baseLayout.first} across × ${baseLayout.second} ${if (baseLayout.second == 1) "row" else "rows"}"
+            isRectangularGrid -> {
+                val cols = baseLayout.first * tileSpan.first
+                val rows = baseLayout.second * tileSpan.second
+                "$cols across × $rows ${if (rows == 1) "row" else "rows"}"
+            }
+            else -> "${baseLayout.first} across × ${baseLayout.second} ${if (baseLayout.second == 1) "row" else "rows"} × $sectionCount sets"
+        }
     }
 
     val photo = wallPhoto?.first
@@ -427,10 +468,23 @@ fun Preview3DScreen(
         ) {
             DuplicatePad(
                 copyCount = copies.size,
-                panelsEach = estimation.finalQuantity,
-                onAdd = { dx, dy -> copies = copies + nextCopy(copies, dx, dy) },
-                onRemove = { copies = copies.dropLast(1) },
-                onClear = { copies = emptyList() }
+                panelsEach = baseEstimation.finalQuantity,
+                totalPanels = estimation.finalQuantity,
+                onAdd = { dx, dy ->
+                    copies = copies + nextCopy(copies, dx, dy)
+                    cartAdded = false
+                    cartProblem = null
+                },
+                onRemove = {
+                    copies = copies.dropLast(1)
+                    cartAdded = false
+                    cartProblem = null
+                },
+                onClear = {
+                    copies = emptyList()
+                    cartAdded = false
+                    cartProblem = null
+                }
             )
         }
 
@@ -454,12 +508,18 @@ fun Preview3DScreen(
                 horizontalAlignment = Alignment.End
             ) {
                 Text(
-                    text = formatDimensions(project.measurement),
+                    text = if (sectionCount == 1) {
+                        formatDimensions(project.measurement)
+                    } else if (isRectangularGrid) {
+                        formatDimensions(coveredMeasurement)
+                    } else {
+                        "${formatDimensions(project.measurement)} ×$sectionCount"
+                    },
                     style = PanelScan.type.cardTitle,
                     color = Color.White
                 )
                 Text(
-                    text = formatAreaWithUnit(project.measurement.areaSquareMeters),
+                    text = formatAreaWithUnit(estimation.surfaceArea),
                     style = PanelScan.type.supporting,
                     color = Color.White.copy(alpha = 0.7f)
                 )
@@ -493,6 +553,7 @@ fun Preview3DScreen(
                             onClick = {
                                 selectedPanel = panel
                                 // A problem with the last panel says nothing about this one.
+                                cartAdded = false
                                 cartProblem = null
                             },
                             modifier = Modifier.width(112.dp)
@@ -559,20 +620,21 @@ fun Preview3DScreen(
                         )
                         SpecRow(
                             label = "Measured surface",
-                            value = formatDimensions(project.measurement)
+                            value = measuredSurfaceLabel
                         )
                         SpecRow(
                             label = "Surface area",
-                            value = formatAreaWithUnit(project.measurement.areaSquareMeters)
+                            value = formatAreaWithUnit(estimation.surfaceArea)
                         )
                         SpecRow(
                             label = "Panel layout",
-                            value = "${layout.first} across × ${layout.second} ${if (layout.second == 1) "row" else "rows"}"
+                            value = layoutLabel
                         )
                         SpecRow(
                             label = "Panels required",
                             value = "${estimation.finalQuantity} panels" +
-                                if (estimation.wastePercent > 0) " (incl. ${estimation.wastePercent}% waste)" else ""
+                                (if (estimation.wastePercent > 0) " (incl. ${estimation.wastePercent}% waste)" else "") +
+                                if (sectionCount > 1) " · ${sectionCount}× sets" else ""
                         )
                         SpecRow(
                             label = "Estimated material cost",
@@ -616,8 +678,8 @@ fun Preview3DScreen(
                     text = if (showPrice) "Proceed to Checkout" else "Log in to Checkout",
                     icon = Icons.Rounded.ShoppingCart,
                     onClick = {
-                        // A panel swapped in here is what gets ordered, so the project remembers it.
-                        if (selectedPanel.id != project.selectedPanel.id) {
+                        // A panel swapped or duplicated in here is what gets ordered, so the project remembers it.
+                        if (selectedPanel.id != project.selectedPanel.id || copies.isNotEmpty()) {
                             onSaveProject(project.copy(selectedPanel = selectedPanel, estimation = estimation))
                         }
                         cartProblem = onProceedToCheckout(selectedPanel, estimation.finalQuantity)
@@ -932,13 +994,14 @@ private fun nextCopy(copies: List<Pair<Int, Int>>, dx: Int, dy: Int): Pair<Int, 
 }
 
 /**
- * Adds view-only copies of the measured panels beside them, to see how the
- * rest of the wall would look. The estimate, count and cart stay as measured.
+ * Adds copies of the measured panels beside them, updating the live panel count,
+ * surface area, estimated cost, and cart quantity with every duplicate added or removed.
  */
 @Composable
 private fun DuplicatePad(
     copyCount: Int,
     panelsEach: Int,
+    totalPanels: Int,
     onAdd: (dx: Int, dy: Int) -> Unit,
     onRemove: () -> Unit,
     onClear: () -> Unit
@@ -972,10 +1035,13 @@ private fun DuplicatePad(
             }
         }
         Text(
-            text = (if (copyCount == 0) "" else "$copyCount ${if (copyCount == 1) "copy" else "copies"} · ") +
-                "For viewing only. Your estimate stays the same.",
+            text = if (copyCount == 0) {
+                "Updates panel count and price automatically."
+            } else {
+                "$copyCount ${if (copyCount == 1) "copy" else "copies"} added · $totalPanels panels total"
+            },
             style = PanelScan.type.label,
-            color = Color.White.copy(alpha = 0.6f),
+            color = Color.White.copy(alpha = 0.75f),
             textAlign = TextAlign.Center
         )
     }

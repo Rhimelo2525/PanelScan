@@ -79,8 +79,9 @@ class DepthPatchSampler {
             if (mm !in 350..12000) continue
             if (cp != null && cb != null) {
                 val confidenceOffset = y * cp.rowStride + x * cp.pixelStride
-                // Allow moderate-confidence depth samples (120..255) so reflections and dark shadow spots still fit a plane.
-                if (confidenceOffset >= cb.limit() || (cb.get(confidenceOffset).toInt() and 0xFF) < 120) continue
+                // Allow moderate-confidence depth samples (90..255) so smooth painted walls,
+                // reflections, and shadow spots acquire a plane faster while RANSAC still rejects outliers.
+                if (confidenceOffset >= cb.limit() || (cb.get(confidenceOffset).toInt() and 0xFF) < 90) continue
             }
             val cameraPoint = RobustDepthGeometry.cameraPoint(x + 0.5f, y + 0.5f, mm / 1000f,
                 focal[0] * sx, focal[1] * sy, principal[0] * sx, principal[1] * sy) ?: continue
@@ -95,28 +96,29 @@ class DepthPatchSampler {
         val tolerance = max(0.014f, 0.009f * range)
         val minimum = if (confidence != null) 12 else 20
         val fullResult = RobustDepthGeometry.fit(samples, tolerance, minimum)
-        // When the center reticle is aimed near the bottom edge/baseboard of a wall while the
-        // floor occupies the lower rows of the 9x9 patch, the full patch straddles the 90°
-        // wall-floor junction (or is dominated by textured floor pixels in the bottom rows).
-        // Fall back to the upper-center sub-patch (rows at and above the center reticle, v <= 1f)
-        // if it cleanly fits a vertical wall plane passing through the center reticle.
+        // When the center reticle is aimed near a wall-floor junction (baseboard) or a vertical
+        // room corner (adjacent wall/pillar), the full 9x9 patch straddles two perpendicular planes
+        // and either fails RANSAC or gets dominated by the adjacent surface. Fall back to the best
+        // sub-patch (upper-center, left-center, or right-center) that cleanly fits a vertical wall
+        // plane passing through the center reticle.
         val result = if (fullResult != null && kotlin.math.abs(fullResult.fit.normal.y) <= 0.70f) {
             fullResult
         } else {
-            val upperSamples = samples.filter { it.v <= 1f }.map {
-                RobustDepthGeometry.Sample(it.point, it.u, it.v + 1.5f)
-            }
             val subMinimum = max(10, (minimum * 2) / 3)
-            val upperResult = RobustDepthGeometry.fit(upperSamples, tolerance, subMinimum)
-            val centerOnPlane = upperResult != null && samples.any { s ->
-                kotlin.math.abs(s.u) <= 1f && kotlin.math.abs(s.v) <= 1f &&
-                    kotlin.math.abs(s.point.minus(upperResult.fit.centroid).dot(upperResult.fit.normal)) <= tolerance
-            }
-            if (upperResult != null && centerOnPlane && kotlin.math.abs(upperResult.fit.normal.y) < 0.35f) {
-                upperResult
-            } else {
-                fullResult
-            }
+            val subCandidates = listOf(
+                samples.filter { it.v <= 1f }.map { RobustDepthGeometry.Sample(it.point, it.u, it.v + 1.5f) },
+                samples.filter { it.u <= 1f }.map { RobustDepthGeometry.Sample(it.point, it.u + 1.5f, it.v) },
+                samples.filter { it.u >= -1f }.map { RobustDepthGeometry.Sample(it.point, it.u - 1.5f, it.v) }
+            )
+            val bestSub = subCandidates.mapNotNull { subSamples ->
+                val candidate = RobustDepthGeometry.fit(subSamples, tolerance, subMinimum) ?: return@mapNotNull null
+                val centerOnPlane = samples.any { s ->
+                    kotlin.math.abs(s.u) <= 1f && kotlin.math.abs(s.v) <= 1f &&
+                        kotlin.math.abs(s.point.minus(candidate.fit.centroid).dot(candidate.fit.normal)) <= tolerance
+                }
+                if (centerOnPlane && kotlin.math.abs(candidate.fit.normal.y) < 0.35f) candidate else null
+            }.minByOrNull { it.fit.rmsResidual }
+            bestSub ?: fullResult
         }
         return Patch(result?.fit, centreDistance, source, depth.timestamp,
             (if (confidence != null) samples.size.toFloat() / count else 0f), result?.fraction ?: 0f, result?.coverage ?: 0)

@@ -51,10 +51,38 @@ object ArMeasurementGeometry {
     private const val MIN_POINT_NORMAL_CAMERA_ALIGNMENT = 0.5736f
 
     /**
+     * Minimum horizontal incidence cosine (`cos(50°) ≈ 0.6428`) for accepting an un-hit tracked
+     * plane projection or depth-patch plane on a wall before Point A is placed. Rejects
+     * perpendicular side walls and corner pillars (70°–90° off camera view) so they cannot
+     * extend across the front wall the user is actually facing.
+     */
+    const val MIN_FRONT_WALL_FACING_COS = 0.6428f
+
+    /**
+     * Minimum horizontal incidence cosine (`cos(65°) ≈ 0.4226`) for accepting a direct in-polygon
+     * tracked wall hit or remembered wall plane before Point A is placed, rejecting extreme
+     * grazing hits along a corner jamb.
+     */
+    const val MIN_DIRECT_WALL_FACING_COS = 0.4226f
+
+    /**
+     * Minimum cosine (`cos(15°) ≈ 0.9659`) for a single-point estimated normal to refine an
+     * already-established facing wall normal; larger single-pixel jumps near corners or glare
+     * are ignored so the wall dot grid never suddenly tilts.
+     */
+    private const val MIN_SINGLE_POINT_REFINEMENT_COS = 0.9659f
+
+    /**
      * Minimum horizontal span (in metres) between Point A and a second 3D wall point before
      * refining the vertical wall plane normal from the 2-point horizontal chord `A -> B`.
      */
     const val MIN_TWO_POINT_WALL_SPAN_M = 0.25f
+
+    /**
+     * Minimum horizontal span (in metres) required for live 2-point wall normal refinement during
+     * active preview so short-range depth jitter near Point A cannot twist the preview line.
+     */
+    const val MIN_LIVE_TWO_POINT_WALL_SPAN_M = 0.70f
 
     /**
      * Maximum horizontal angle (cos 38° ≈ 0.788) between Point A's initial wall normal and the
@@ -62,6 +90,31 @@ object ArMeasurementGeometry {
      * while any 1°–35° single-point normal drift at Point A is corrected to the true wall plane.
      */
     private const val MIN_TWO_POINT_NORMAL_AGREEMENT_COS = 0.7880f
+
+    /**
+     * Tighter horizontal angle agreement (`cos(22°) ≈ 0.9272`) for live 2-point refinement while
+     * panning toward Point B, preventing noisy hits from swinging the wall plane sideways.
+     */
+    const val MIN_LIVE_TWO_POINT_AGREEMENT_COS = 0.9272f
+
+    /**
+     * Whether [plane] faces the camera ray [rayDirection] directly enough to be the surface the
+     * user is aiming at rather than a perpendicular side wall or grazing corner plane.
+     */
+    fun isPlaneFacingCameraRay(
+        surfaceType: SurfaceType,
+        rayDirection: WorldPoint3,
+        plane: PlaneSignature,
+        minCos: Float = MIN_FRONT_WALL_FACING_COS
+    ): Boolean = if (surfaceType == SurfaceType.WALL) {
+        val rayH = normalised(rayDirection.x, 0f, rayDirection.z)
+        val nH = normalised(plane.normalX, 0f, plane.normalZ)
+        rayH != null && nH != null && abs(rayH.x * nH.x + rayH.z * nH.z) >= minCos
+    } else {
+        val ray = normalised(rayDirection.x, rayDirection.y, rayDirection.z)
+        val n = normalised(plane.normalX, plane.normalY, plane.normalZ)
+        ray != null && n != null && abs(ray.x * n.x + ray.y * n.y + ray.z * n.z) >= minCos
+    }
 
     /**
      * Locks a wall [plane] so its normal is strictly horizontal (`normalY = 0`, unit length in XZ),
@@ -104,19 +157,21 @@ object ArMeasurementGeometry {
         anchorA: WorldPoint3,
         secondPoint: WorldPoint3,
         cameraOrigin: WorldPoint3? = null,
-        referencePlane: PlaneSignature? = null
+        referencePlane: PlaneSignature? = null,
+        minSpanMetres: Float = MIN_TWO_POINT_WALL_SPAN_M,
+        minAgreementCos: Float = MIN_TWO_POINT_NORMAL_AGREEMENT_COS
     ): PlaneSignature? {
         val dx = secondPoint.x - anchorA.x
         val dz = secondPoint.z - anchorA.z
         val horizSpan = sqrt(dx * dx + dz * dz)
-        if (horizSpan < MIN_TWO_POINT_WALL_SPAN_M) return null
+        if (horizSpan < minSpanMetres) return null
 
         // Perpendicular to horizontal chord (dx, 0, dz) in XZ is (-dz, 0, dx).
         val rawNormal = normalised(-dz, 0f, dx) ?: return null
         val refNormal = referencePlane?.let { normalised(it.normalX, 0f, it.normalZ) }
         if (refNormal != null) {
             val dot = abs(rawNormal.x * refNormal.x + rawNormal.z * refNormal.z)
-            if (dot < MIN_TWO_POINT_NORMAL_AGREEMENT_COS) return null
+            if (dot < minAgreementCos) return null
         }
 
         val flip = when {
@@ -317,16 +372,30 @@ object ArMeasurementGeometry {
             val horizontalFromCamera = normalised(-cameraDirection.x, 0f, -cameraDirection.z)
             val horizontalFromNormal = estimatedNormal?.let { normalised(it.x, 0f, it.z) }
             val horizontalFromFallback = fallbackWallNormal?.let { normalised(it.x, 0f, it.z) }
-            val candidateNormal = horizontalFromNormal ?: horizontalFromFallback
-            // Keep the surface normal (from depth/feature point or already-detected wall plane)
-            // as long as the camera is viewing the wall within ~55° of its normal, so panning
-            // to the left/right corners of a wide wall does not rotate the wall plane normal
-            // to follow the angled camera ray.
-            val alignedNormal = if (candidateNormal != null && horizontalFromCamera != null) {
-                val dot = abs(candidateNormal.x * horizontalFromCamera.x + candidateNormal.z * horizontalFromCamera.z)
-                if (dot >= MIN_POINT_NORMAL_CAMERA_ALIGNMENT) candidateNormal else (horizontalFromFallback ?: horizontalFromCamera)
+
+            val validFallback = if (horizontalFromFallback != null && horizontalFromCamera != null) {
+                val dot = abs(horizontalFromFallback.x * horizontalFromCamera.x + horizontalFromFallback.z * horizontalFromCamera.z)
+                if (dot >= MIN_POINT_NORMAL_CAMERA_ALIGNMENT) horizontalFromFallback else null
             } else {
-                candidateNormal ?: horizontalFromCamera
+                horizontalFromFallback
+            }
+            val validEstimated = if (horizontalFromNormal != null && horizontalFromCamera != null) {
+                val dot = abs(horizontalFromNormal.x * horizontalFromCamera.x + horizontalFromNormal.z * horizontalFromCamera.z)
+                if (dot >= MIN_FRONT_WALL_FACING_COS) horizontalFromNormal else null
+            } else {
+                horizontalFromNormal
+            }
+
+            // Preserve an established facing wall plane instead of letting a single noisy depth or
+            // corner feature pixel twist the plane sideways.
+            val alignedNormal = when {
+                validFallback != null && validEstimated != null -> {
+                    val agree = abs(validFallback.x * validEstimated.x + validFallback.z * validEstimated.z)
+                    if (agree >= MIN_SINGLE_POINT_REFINEMENT_COS) validEstimated else validFallback
+                }
+                validFallback != null -> validFallback
+                validEstimated != null -> validEstimated
+                else -> horizontalFromCamera
             }
             val n = alignedNormal ?: WorldPoint3(0f, 0f, 1f)
             val flip = if (n.x * -cameraDirection.x + n.z * -cameraDirection.z < 0f) -1f else 1f
@@ -896,4 +965,197 @@ object ArMeasurementGeometry {
         y = a.y + (b.y - a.y) * t,
         z = a.z + (b.z - a.z) * t
     )
+}
+
+/** Evidence strength tier for wall-plane stabilization before Point A is placed. */
+enum class WallSourceTier(val rank: Int) {
+    POINT(1),
+    DEPTH_PATCH(2),
+    TRACKED_PLANE(3)
+}
+
+/**
+ * Temporal stabilizer for vertical wall detection before Point A is placed.
+ *
+ * Smooths small yaw/depth jitter on plain walls, ignores 1–2 frame corner or glare spikes,
+ * prevents weak single-point hits from twisting a tracked/depth-confirmed wall, and switches
+ * immediately when the user turns the camera to face a different wall.
+ */
+class WallPlaneStabilizer {
+    private var current: PlaneSignature? = null
+    private var currentTier: WallSourceTier = WallSourceTier.POINT
+    private var pendingSwitch: PlaneSignature? = null
+    private var pendingSwitchCount: Int = 0
+
+    fun reset() {
+        current = null
+        currentTier = WallSourceTier.POINT
+        pendingSwitch = null
+        pendingSwitchCount = 0
+    }
+
+    fun update(
+        candidate: PlaneSignature,
+        tier: WallSourceTier,
+        rayDirection: WorldPoint3
+    ): PlaneSignature {
+        val raw = ArMeasurementGeometry.verticalWallPlane(
+            plane = candidate,
+            fallbackCameraDir = rayDirection
+        )
+        val facingFlip = if (raw.normalX * -rayDirection.x + raw.normalZ * -rayDirection.z < 0f) -1f else 1f
+        val normalized = raw.copy(
+            normalX = raw.normalX * facingFlip,
+            normalY = 0f,
+            normalZ = raw.normalZ * facingFlip
+        )
+
+        val existing = current
+        // First lock, or camera turned away from the old wall: accept the new facing wall immediately.
+        if (existing == null ||
+            !ArMeasurementGeometry.isPlaneFacingCameraRay(
+                SurfaceType.WALL,
+                rayDirection,
+                existing,
+                ArMeasurementGeometry.MIN_DIRECT_WALL_FACING_COS
+            )
+        ) {
+            current = normalized
+            currentTier = tier
+            pendingSwitch = null
+            pendingSwitchCount = 0
+            return normalized
+        }
+
+        // Orient existing normal to the same hemisphere as normalized before measuring angle/blending.
+        val eFlip = if (existing.normalX * normalized.normalX + existing.normalZ * normalized.normalZ < 0f) -1f else 1f
+        val enx = existing.normalX * eFlip
+        val enz = existing.normalZ * eFlip
+        val dot = (enx * normalized.normalX + enz * normalized.normalZ).coerceIn(-1f, 1f)
+        val separation = ArMeasurementGeometry.distanceToPlane(
+            WorldPoint3(normalized.centerX, normalized.centerY, normalized.centerZ),
+            existing
+        )
+
+        val sameWall = dot >= SAME_WALL_COS && separation <= SAME_WALL_SEPARATION_M
+        if (sameWall) {
+            pendingSwitch = null
+            pendingSwitchCount = 0
+
+            // Never let a weaker single-point hit twist a tracked or depth-confirmed wall normal.
+            if (tier.rank < currentTier.rank) {
+                val projected = ArMeasurementGeometry.projectOntoPlane(
+                    WorldPoint3(normalized.centerX, normalized.centerY, normalized.centerZ),
+                    existing
+                )
+                val kept = existing.copy(
+                    normalX = enx,
+                    normalY = 0f,
+                    normalZ = enz,
+                    centerX = projected.x,
+                    centerY = projected.y,
+                    centerZ = projected.z
+                )
+                current = kept
+                return kept
+            }
+
+            if (tier.rank > currentTier.rank) {
+                currentTier = tier
+            }
+
+            val alpha = when (tier) {
+                WallSourceTier.TRACKED_PLANE -> 0.45f
+                WallSourceTier.DEPTH_PATCH -> 0.25f
+                WallSourceTier.POINT -> 0.12f
+            }
+
+            // Deadband (< 1.5°): suppress micro-shimmer on the wall dot grid.
+            val blendedNx: Float
+            val blendedNz: Float
+            if (dot >= NORMAL_DEADBAND_COS && tier != WallSourceTier.TRACKED_PLANE) {
+                blendedNx = enx
+                blendedNz = enz
+            } else {
+                val bx = enx * (1f - alpha) + normalized.normalX * alpha
+                val bz = enz * (1f - alpha) + normalized.normalZ * alpha
+                val len = sqrt(bx * bx + bz * bz)
+                if (len > 1e-6f) {
+                    blendedNx = bx / len
+                    blendedNz = bz / len
+                } else {
+                    blendedNx = enx
+                    blendedNz = enz
+                }
+            }
+
+            // Smooth the plane depth offset along the blended normal while tracking the reticle center.
+            val existingOffset = existing.centerX * blendedNx + existing.centerZ * blendedNz
+            val candOffset = normalized.centerX * blendedNx + normalized.centerZ * blendedNz
+            val targetOffset = existingOffset * (1f - alpha) + candOffset * alpha
+            val offsetDelta = targetOffset - candOffset
+            val smoothed = PlaneSignature(
+                normalX = blendedNx,
+                normalY = 0f,
+                normalZ = blendedNz,
+                centerX = normalized.centerX + blendedNx * offsetDelta,
+                centerY = normalized.centerY,
+                centerZ = normalized.centerZ + blendedNz * offsetDelta
+            )
+            current = smoothed
+            return smoothed
+        }
+
+        // Candidate differs meaningfully from the current wall (e.g. corner spike or new wall):
+        // require consecutive agreeing frames before switching so single-frame noise never tilts the wall.
+        val requiredFrames = if (tier == WallSourceTier.TRACKED_PLANE && currentTier.rank < tier.rank) 2 else 3
+        val prevPending = pendingSwitch
+        val agreesWithPending = prevPending != null &&
+            abs(prevPending.normalX * normalized.normalX + prevPending.normalZ * normalized.normalZ) >= PENDING_AGREE_COS &&
+            ArMeasurementGeometry.distanceToPlane(
+                WorldPoint3(normalized.centerX, normalized.centerY, normalized.centerZ),
+                prevPending
+            ) <= PENDING_SEPARATION_M
+
+        if (agreesWithPending) {
+            pendingSwitchCount += 1
+            pendingSwitch = normalized
+        } else {
+            pendingSwitch = normalized
+            pendingSwitchCount = 1
+        }
+
+        if (pendingSwitchCount >= requiredFrames) {
+            current = normalized
+            currentTier = tier
+            pendingSwitch = null
+            pendingSwitchCount = 0
+            return normalized
+        }
+
+        // Hold the steady current wall while waiting to confirm whether the change is real.
+        val projected = ArMeasurementGeometry.projectOntoPlane(
+            WorldPoint3(normalized.centerX, normalized.centerY, normalized.centerZ),
+            existing
+        )
+        return existing.copy(
+            normalX = enx,
+            normalY = 0f,
+            normalZ = enz,
+            centerX = projected.x,
+            centerY = projected.y,
+            centerZ = projected.z
+        )
+    }
+
+    private companion object {
+        /** cos(16°) ≈ 0.9613: candidates within 16° and 14 cm refine the same wall. */
+        const val SAME_WALL_COS = 0.9613f
+        const val SAME_WALL_SEPARATION_M = 0.14f
+        /** cos(1.5°) ≈ 0.99966: ignore sub-1.5° jitter to keep dots rock-steady. */
+        const val NORMAL_DEADBAND_COS = 0.99966f
+        /** cos(12°) ≈ 0.9781: consecutive candidate frames must agree before switching walls. */
+        const val PENDING_AGREE_COS = 0.9781f
+        const val PENDING_SEPARATION_M = 0.10f
+    }
 }
