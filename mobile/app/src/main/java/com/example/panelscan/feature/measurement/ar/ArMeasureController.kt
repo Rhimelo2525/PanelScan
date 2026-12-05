@@ -193,8 +193,8 @@ class ArMeasureController(
     private var guideNodes = mutableListOf<CubeNode>()
     private val cornerNodes = mutableListOf<SphereNode>()
     private val gridCornerOffsets = mutableListOf<WorldPoint3>()
-    /** Rigid `(dx, 0, dz)` offsets of the 4 ceiling corners relative to `placed[0]` so a completed ceiling box stays rock-steady where placed. */
-    private val lockedCeilingCornerDeltas = mutableListOf<WorldPoint3>()
+    /** Rigid pinned frame for the completed 4-corner grid (Wall or Ceiling), anchored to `placed[0]` so camera motion never shifts or rotates it. */
+    private var pinnedGridFrame: PinnedGridFrame? = null
     private var gridNormal: WorldPoint3? = null
     private var activeCornerIndex: Int? = null
     private var cornerGrabOffsetX = 0f
@@ -458,17 +458,32 @@ class ArMeasureController(
 
         countFrame(frame.timestamp)
 
+        // Keep camera matrices, completed 3D grid bars, and the 4 draggable corner handles
+        // synced at full display frame rate (60 FPS) so moving the camera never causes the
+        // corner handles or grid bars to lag behind where they are pinned on the wall/ceiling.
+        if (frame.camera.trackingState == TrackingState.TRACKING) {
+            frame.camera.getViewMatrix(lastViewMatrix, 0)
+            frame.camera.getProjectionMatrix(lastProjectionMatrix, 0, PHOTO_NEAR, PHOTO_FAR)
+            hasCameraMatrices = true
+            if (placed.size >= 3 && !dotsHiddenForPhoto) {
+                updateGuides()
+                val liveHandles = projectGridCornerHandles()
+                update {
+                    if (it.cornerHandles == liveHandles && it.activeCornerIndex == activeCornerIndex) {
+                        it
+                    } else {
+                        it.copy(cornerHandles = liveHandles, activeCornerIndex = activeCornerIndex)
+                    }
+                }
+            }
+        }
+
         val now = SystemClock.uptimeMillis()
         if (now - lastSampleAt < SAMPLE_INTERVAL_MS) return
         lastSampleAt = now
 
         val started = System.nanoTime()
         try {
-            if (frame.camera.trackingState == TrackingState.TRACKING) {
-                frame.camera.getViewMatrix(lastViewMatrix, 0)
-                frame.camera.getProjectionMatrix(lastProjectionMatrix, 0, PHOTO_NEAR, PHOTO_FAR)
-                hasCameraMatrices = true
-            }
             sample(session, frame, now)
             val inView = measuredAreaInView(frame)
             val handles = if (placed.size >= 3) projectGridCornerHandles() else emptyList()
@@ -1685,7 +1700,7 @@ class ArMeasureController(
         quickLockedSurface = null
         wallStabilizer.reset()
         ceilingStabilizer.reset()
-        lockedCeilingCornerDeltas.clear()
+        pinnedGridFrame = null
         lastValidHit = null
         lastValidHitAt = 0L
         dropLock()
@@ -1897,7 +1912,7 @@ class ArMeasureController(
         quickLockedSurface = null
         wallStabilizer.reset()
         ceilingStabilizer.reset()
-        lockedCeilingCornerDeltas.clear()
+        pinnedGridFrame = null
         quickSamples.clear()
         currentHit = null
         snappedHit = null
@@ -1914,6 +1929,38 @@ class ArMeasureController(
      * panning to a plain far corner.
      */
     private fun quickFrame(frame: Frame, view: ARSceneView, now: Long) {
+        // Once all 3 points are placed and the 4-corner grid is pinned to the surface, never run
+        // reticle hit tests or mutate quickLockedSurface / gridNormal — keep the grid rock-steady
+        // where pinned and only move corners when the user explicitly drags a corner handle.
+        if (placed.size >= 3) {
+            currentHit = null
+            hideSurfaceDots()
+            val measurement = computeMeasurement()
+            update { c ->
+                c.copy(
+                    quickMode = true,
+                    step = MeasureStep.Complete,
+                    phase = ArPhase.MeasurementComplete,
+                    confidence = HitConfidence.Good,
+                    surfaceDetected = true,
+                    surfaceLocked = true,
+                    pointCount = placed.size,
+                    widthMeters = measurement.first,
+                    heightMeters = measurement.second,
+                    areaSquareMeters = measurement.third,
+                    transientMessage = activeTransient(now),
+                    torchAvailable = torchAvailable,
+                    torchEnabled = torchEnabled,
+                    scanStage = ScanStageResolver.resolve(true, true, true, placed.size),
+                    issue = ScanIssue.NONE,
+                    canChangeSurface = false,
+                    diagnostics = null
+                )
+            }
+            updateGuides()
+            return
+        }
+
         val session = view.session
         val camPose = frame.camera.pose
         val dir = FloatArray(3)
@@ -2152,7 +2199,22 @@ class ArMeasureController(
             floatArrayOf(position.x, position.y, position.z),
             SurfaceMath.quaternionFromUpTo(surface.normal())
         )
-        val anchor = try { session.createAnchor(pose) } catch (e: Throwable) {
+        // Prefer attaching the anchor directly to a tracked coplanar ARCore Plane so ARCore keeps
+        // the pinned grid glued onto the physical wall/ceiling surface as the camera moves.
+        val anchorPlane = hit.plane?.takeIf {
+            it.trackingState == TrackingState.TRACKING &&
+                it.subsumedBy == null &&
+                matchesSurface(planeKind(it)) &&
+                ArMeasurementGeometry.areCoplanar(surface, planeSignature(it))
+        } ?: quickPlane?.takeIf {
+            it.trackingState == TrackingState.TRACKING &&
+                it.subsumedBy == null &&
+                matchesSurface(planeKind(it)) &&
+                ArMeasurementGeometry.areCoplanar(surface, planeSignature(it))
+        } ?: planeThrough(session, position)
+        val anchor = try {
+            runCatching { anchorPlane?.createAnchor(pose) }.getOrNull() ?: session.createAnchor(pose)
+        } catch (e: Throwable) {
             showTransient("Could not lock that point — try again"); return false
         }
         val node = try { createMarker(view, anchor, placed.size) } catch (e: Throwable) {
@@ -2410,10 +2472,11 @@ class ArMeasureController(
         val cy = view.height / 2f
         val near = QUICK_PROBE_OFFSET_PX
         val far = QUICK_PROBE_OFFSET_PX * 2f
-        // 9-point probe ring around the reticle so a localized reflection or sudden dark spot
-        // at the center pixel is bypassed by neighboring points on the same wall/ceiling.
-        // Center, horizontal, and upper probes are checked before lower probes so aiming near
-        // the bottom edge/baseboard of a wall prefers the wall above rather than the floor below.
+        val wide = QUICK_PROBE_OFFSET_PX * 4f
+        // Multi-ring probe around the reticle so a blank white wall patch, reflection, or shadow
+        // at the center pixel still acquires real wall depth from nearby wall features (outlets,
+        // switches, paint texture, or edges). Outer wide probes stay strictly horizontal/above
+        // the reticle (never below cy) so aiming near the baseboard never pulls in floor points.
         val probes = listOf(
             cx to cy,
             (cx - near) to cy,
@@ -2421,6 +2484,11 @@ class ArMeasureController(
             cx to (cy - near),
             (cx - far) to (cy - far),
             (cx + far) to (cy - far),
+            cx to (cy - wide),
+            (cx - wide) to cy,
+            (cx + wide) to cy,
+            (cx - wide) to (cy - near),
+            (cx + wide) to (cy - near),
             cx to (cy + near),
             (cx - far) to (cy + far),
             (cx + far) to (cy + far)
@@ -2649,7 +2717,7 @@ class ArMeasureController(
         quickLockedSurface = null
         wallStabilizer.reset()
         ceilingStabilizer.reset()
-        lockedCeilingCornerDeltas.clear()
+        pinnedGridFrame = null
         lastValidHit = null
         lastValidHitAt = 0L
         quickSamples.clear()
@@ -2684,13 +2752,13 @@ class ArMeasureController(
     private fun refreshAfterPointChange() {
         clearGuides()
         if (placed.size >= 3) {
-            if (gridCornerOffsets.size != 4) {
+            if (pinnedGridFrame == null) {
                 initializeGridCorners()
             }
             placed.forEach { it.node.isVisible = false }
         } else {
             gridCornerOffsets.clear()
-            lockedCeilingCornerDeltas.clear()
+            pinnedGridFrame = null
             if (placed.isEmpty()) {
                 gridNormal = null
             }
@@ -2740,6 +2808,9 @@ class ArMeasureController(
     private fun currentGridSurface(): PlaneSignature? {
         if (placed.isEmpty()) return null
         val p0 = placed[0].position().toWorldPoint()
+        // Once the 4-corner grid is pinned, always return its locked plane centered at the
+        // single master anchor p0 — never recompute or rotate the normal as the camera moves.
+        pinnedGridFrame?.let { return it.planeAt(p0) }
         if (surfaceType == SurfaceType.CEILING) {
             val ceiling = PlaneSignature(0f, -1f, 0f, p0.x, p0.y, p0.z)
             gridNormal = ceiling.normal()
@@ -2778,28 +2849,21 @@ class ArMeasureController(
         if (placed.size < 3) return
         gridCornerOffsets.clear()
         repeat(4) { gridCornerOffsets += WorldPoint3(0f, 0f, 0f) }
-        lockedCeilingCornerDeltas.clear()
-        if (surfaceType == SurfaceType.CEILING) {
-            val p0 = placed[0].position().toWorldPoint()
-            val p1 = placed[1].position().toWorldPoint()
-            val p2 = placed[2].position().toWorldPoint()
-            val ceilingSurface = PlaneSignature(0f, -1f, 0f, p0.x, p0.y, p0.z)
-            val initial = ArMeasurementGeometry.initialGridCorners(p0, p1, p2, ceilingSurface)
-            if (initial.size == 4) {
-                initial.forEach { corner ->
-                    lockedCeilingCornerDeltas += WorldPoint3(corner.x - p0.x, 0f, corner.z - p0.z)
-                }
-            }
+        pinnedGridFrame = null
+        val surface = currentGridSurface() ?: return
+        val p0 = placed[0].position().toWorldPoint()
+        val p1 = placed[1].position().toWorldPoint()
+        val p2 = placed[2].position().toWorldPoint()
+        val initial = ArMeasurementGeometry.initialGridCorners(p0, p1, p2, surface)
+        if (initial.size == 4) {
+            pinnedGridFrame = PinnedGridFrame.fromInitialCorners(p0, initial, surface)
+            pinnedGridFrame?.let { gridNormal = it.surfaceNormal }
         }
     }
 
     private fun liveBaseGridCorners(surface: PlaneSignature?): List<WorldPoint3> {
         val p0 = placed[0].position().toWorldPoint()
-        if (surfaceType == SurfaceType.CEILING && lockedCeilingCornerDeltas.size == 4) {
-            return lockedCeilingCornerDeltas.map { delta ->
-                WorldPoint3(p0.x + delta.x, p0.y, p0.z + delta.z)
-            }
-        }
+        pinnedGridFrame?.let { return it.cornersAt(p0) }
         val p1 = placed[1].position().toWorldPoint()
         val p2 = placed[2].position().toWorldPoint()
         return ArMeasurementGeometry.initialGridCorners(p0, p1, p2, surface)
@@ -2807,18 +2871,19 @@ class ArMeasureController(
 
     /**
      * Live 3D world positions of the 4 grid corners `[bottomLeft, bottomRight, topRight, topLeft]`,
-     * derived live from the 3 ARCore anchors (`placed[0]`, `placed[1]`, `placed[2]`) so multi-anchor
-     * SLAM bundle adjustments across wide walls continuously refine the dimensions, plus any
-     * independent per-corner manual drag offset in [gridCornerOffsets] projected onto the locked surface.
+     * rigidly pinned to the master anchor `placed[0]` via [pinnedGridFrame] so moving the camera
+     * never shifts or rotates the box, while dragging any corner updates that corner on the locked plane.
      */
     private fun currentGridCorners(): List<WorldPoint3> {
         if (placed.size < 3) return emptyList()
-        if (gridCornerOffsets.size != 4) initializeGridCorners()
+        if (pinnedGridFrame == null) initializeGridCorners()
+        val p0 = placed[0].position().toWorldPoint()
+        pinnedGridFrame?.let { return it.cornersAt(p0) }
         val surface = currentGridSurface()
         val baseCorners = liveBaseGridCorners(surface)
         if (baseCorners.size < 4) return emptyList()
         return baseCorners.mapIndexed { index, base ->
-            val offset = gridCornerOffsets[index]
+            val offset = gridCornerOffsets.getOrElse(index) { WorldPoint3(0f, 0f, 0f) }
             val raw = WorldPoint3(base.x + offset.x, base.y + offset.y, base.z + offset.z)
             if (surface != null) ArMeasurementGeometry.projectOntoPlane(raw, surface) else raw
         }
@@ -2895,22 +2960,27 @@ class ArMeasureController(
             maxDistance = MAX_HIT_DISTANCE_M
         ) ?: return false
 
-        val updatedCorners = ArMeasurementGeometry.moveGridCornerOnPlane(
-            corners = currentGridCorners(),
-            cornerIndex = index,
-            targetPoint = hitOnPlane,
-            plane = surface
-        )
-        val baseCorners = liveBaseGridCorners(surface)
-        if (baseCorners.size == 4 && updatedCorners.size == 4) {
-            if (gridCornerOffsets.size != 4) initializeGridCorners()
-            val moved = updatedCorners[index]
-            val base = baseCorners[index]
-            gridCornerOffsets[index] = WorldPoint3(
-                x = moved.x - base.x,
-                y = moved.y - base.y,
-                z = moved.z - base.z
+        val pinned = pinnedGridFrame
+        if (pinned != null) {
+            pinned.moveCorner(placed[0].position().toWorldPoint(), index, hitOnPlane)
+        } else {
+            val updatedCorners = ArMeasurementGeometry.moveGridCornerOnPlane(
+                corners = currentGridCorners(),
+                cornerIndex = index,
+                targetPoint = hitOnPlane,
+                plane = surface
             )
+            val baseCorners = liveBaseGridCorners(surface)
+            if (baseCorners.size == 4 && updatedCorners.size == 4) {
+                if (gridCornerOffsets.size != 4) initializeGridCorners()
+                val moved = updatedCorners[index]
+                val base = baseCorners[index]
+                gridCornerOffsets[index] = WorldPoint3(
+                    x = moved.x - base.x,
+                    y = moved.y - base.y,
+                    z = moved.z - base.z
+                )
+            }
         }
         updateGuides()
         val measurement = computeMeasurement()
@@ -3566,7 +3636,7 @@ class ArMeasureController(
         guideNodes.clear()
         cornerNodes.clear()
         gridCornerOffsets.clear()
-        lockedCeilingCornerDeltas.clear()
+        pinnedGridFrame = null
         gridNormal = null
         activeCornerIndex = null
         hasCameraMatrices = false

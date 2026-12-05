@@ -46,7 +46,10 @@ class DepthPatchSampler {
     private fun read(frame: Frame, depth: Image, confidence: Image?, width: Int, height: Int, source: SurfaceEvidenceSource): Patch {
         val count = 81
         val input = FloatArray(count * 2)
-        val radius = 0.12f * min(width, height)
+        // Use a slightly wider patch for Full Depth fallback on smooth painted walls so ARCore's
+        // dense depth map spans enough surface area to lock cleanly without corner interference.
+        val patchFraction = if (confidence != null) 0.12f else 0.15f
+        val radius = patchFraction * min(width, height)
         for (i in 0 until count) {
             input[2 * i] = width / 2f + (i % 9 - 4) * radius / 4f
             input[2 * i + 1] = height / 2f + (i / 9 - 4) * radius / 4f
@@ -93,8 +96,12 @@ class DepthPatchSampler {
         val range = centreDistance ?: samples.takeIf { it.isNotEmpty() }?.let {
             it.map { s -> s.point.minus(cameraPosition).length() }.sorted()[it.size / 2]
         } ?: 1.5f
-        val tolerance = max(0.014f, 0.009f * range)
-        val minimum = if (confidence != null) 12 else 20
+        val tolerance = if (confidence != null) {
+            max(0.014f, 0.009f * range)
+        } else {
+            max(0.019f, 0.013f * range)
+        }
+        val minimum = if (confidence != null) 12 else 18
         val fullResult = RobustDepthGeometry.fit(samples, tolerance, minimum)
         // When the center reticle is aimed near a wall-floor junction (baseboard), a vertical
         // room corner, or a recessed ceiling cove/soffit lip, the full 9x9 patch straddles two

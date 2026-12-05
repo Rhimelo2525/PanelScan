@@ -34,8 +34,8 @@ android {
         applicationId = "com.example.panelscan"
         minSdk = 24
         targetSdk = 37
-        versionCode = 18
-        versionName = "2.5"
+        versionCode = 19
+        versionName = "2.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

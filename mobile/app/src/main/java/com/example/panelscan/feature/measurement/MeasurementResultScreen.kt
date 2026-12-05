@@ -61,6 +61,7 @@ import com.example.panelscan.core.ui.formatThicknessCm
 import com.example.panelscan.core.ui.BadgeTone
 import com.example.panelscan.core.ui.PanelImage
 import com.example.panelscan.core.ui.PanelCard
+import com.example.panelscan.core.ui.PanelScanChip
 import com.example.panelscan.core.ui.PanelScanTopBar
 import com.example.panelscan.core.ui.PanelTexture
 import com.example.panelscan.core.ui.PrimaryButton
@@ -161,8 +162,8 @@ fun MeasurementResultScreen(
         return
     }
 
-    val estimation = remember(width, height, panel) {
-        if (isValid) EstimationLogic.calculateEstimation(width, height, panel, EstimationLogic.DEFAULT_WASTE_PERCENT) else null
+    val estimation = remember(width, height, panel, wastePercent) {
+        if (isValid) EstimationLogic.calculateEstimation(width, height, panel, wastePercent) else null
     }
     val layout = remember(width, height, panel) {
         if (isValid) EstimationLogic.layout(width, height, panel) else (0 to 0)
@@ -240,6 +241,25 @@ fun MeasurementResultScreen(
                     SpecRow(label = "Color", value = panel.material ?: "—")
                 }
 
+                // ---- Waste allowance
+                Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                    SectionTitle("Waste allowance")
+                    Text(
+                        text = "Extra panels for cuts and fitting. Choose None for exact rounded-up panels, 10% (×1.10) for typical walls, or 15% (×1.15) for extra allowance.",
+                        style = PanelScan.type.supporting,
+                        color = colors.textSecondary
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                        EstimationLogic.WASTE_OPTIONS.forEach { option ->
+                            PanelScanChip(
+                                text = if (option == 0) "None" else "$option%",
+                                selected = option == wastePercent,
+                                onClick = { onWasteChange(option) }
+                            )
+                        }
+                    }
+                }
+
                 // ---- Estimate
                 if (estimation != null) {
                     PanelCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(Spacing.md)) {
@@ -253,7 +273,7 @@ fun MeasurementResultScreen(
                         SpecRow(label = "Panels to cover the area", value = "${estimation.baseQuantity} panels")
                         SpecRow(
                             label = "Waste allowance",
-                            value = "${estimation.wastePercent}%"
+                            value = if (estimation.wastePercent == 0) "None" else "${estimation.wastePercent}%"
                         )
                         HorizontalDivider(color = colors.border, modifier = Modifier.padding(vertical = Spacing.xxs))
                         SpecRow(

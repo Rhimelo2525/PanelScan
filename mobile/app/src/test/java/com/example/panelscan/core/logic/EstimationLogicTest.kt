@@ -182,4 +182,28 @@ class EstimationLogicTest {
         assertEquals(6930.0, twoCopies.estimatedCost!!, 0.01)
         assertEquals(base.surfaceArea * 3.0, twoCopies.surfaceArea, 1e-6)
     }
+
+    @Test
+    fun `waste allowance options offer None, 10%, and 15% applied to rounded-up panel count`() {
+        assertEquals(listOf(0, 10, 15), EstimationLogic.WASTE_OPTIONS)
+
+        // Example: surface area / panel area = 4.2 -> rounded up to 5 base panels.
+        val unitPanel = PVCPanel("u1", "Unit Panel", "WPC Wall Panel", 1.0, 1.0, "t", 300.0)
+        val none = EstimationLogic.calculateEstimation(2.1, 2.0, unitPanel, 0)
+        val ten = EstimationLogic.calculateEstimation(2.1, 2.0, unitPanel, 10)
+        val fifteen = EstimationLogic.calculateEstimation(2.1, 2.0, unitPanel, 15)
+
+        assertEquals(5, none.baseQuantity)
+        assertEquals(5, none.finalQuantity)   // None (as-is)
+        assertEquals(6, ten.finalQuantity)    // ceil(5 * 1.10 = 5.5) = 6
+        assertEquals(6, fifteen.finalQuantity) // ceil(5 * 1.15 = 5.75) = 6
+
+        // Example with 7 base panels where 10% and 15% diverge:
+        val sevenNone = EstimationLogic.calculateEstimation(7.0, 1.0, unitPanel, 0)
+        val sevenTen = EstimationLogic.calculateEstimation(7.0, 1.0, unitPanel, 10)
+        val sevenFifteen = EstimationLogic.calculateEstimation(7.0, 1.0, unitPanel, 15)
+        assertEquals(7, sevenNone.finalQuantity)    // 7
+        assertEquals(8, sevenTen.finalQuantity)     // ceil(7 * 1.10 = 7.7) = 8
+        assertEquals(9, sevenFifteen.finalQuantity) // ceil(7 * 1.15 = 8.05) = 9
+    }
 }

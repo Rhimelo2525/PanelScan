@@ -721,4 +721,47 @@ class ArMeasurementGeometryTest {
         val afterWeakPoint = stabilizer.update(WorldPoint3(0.1f, 2.52f, -1.5f), WallSourceTier.POINT)
         assertEquals(2.60f, afterWeakPoint.centerY, 1e-4f)
     }
+
+    @Test
+    fun `pinned grid frame stays rigidly fixed on wall and ceiling while still allowing independent 4-corner drag`() {
+        // Wall case
+        val wall = PlaneSignature(0f, 0f, 1f, 0f, 2.0f, -2.0f)
+        val p0 = WorldPoint3(0f, 2.0f, -2.0f)
+        val p1 = WorldPoint3(1.8f, 2.0f, -2.0f)
+        val p2 = WorldPoint3(1.8f, 0.5f, -2.0f)
+        val initialWall = ArMeasurementGeometry.initialGridCorners(p0, p1, p2, wall)
+        val pinnedWall = PinnedGridFrame.fromInitialCorners(p0, initialWall, wall)!!
+
+        val beforeDrag = pinnedWall.cornersAt(p0)
+        assertEquals(4, beforeDrag.size)
+        val (w0, h0) = ArMeasurementGeometry.quadDimensions(beforeDrag)
+        assertEquals(1.8, w0, 1e-3)
+        assertEquals(1.5, h0, 1e-3)
+
+        // Dragging only top-right (index 2) moves corner 2 while keeping corners 0, 1, 3 fixed.
+        val afterDrag = pinnedWall.moveCorner(p0, 2, WorldPoint3(2.2f, 2.3f, -1.7f))
+        assertEquals(beforeDrag[0].x, afterDrag[0].x, 1e-4f)
+        assertEquals(beforeDrag[0].y, afterDrag[0].y, 1e-4f)
+        assertEquals(beforeDrag[1].x, afterDrag[1].x, 1e-4f)
+        assertEquals(beforeDrag[3].x, afterDrag[3].x, 1e-4f)
+        assertEquals(2.2f, afterDrag[2].x, 1e-4f)
+        assertEquals(2.3f, afterDrag[2].y, 1e-4f)
+        assertEquals(-2.0f, afterDrag[2].z, 1e-4f) // stays strictly flush on wall plane z = -2.0
+
+        // Ceiling case: stays rigidly flat at y = 2.60 m and allows independent corner adjustment.
+        val ceiling = PlaneSignature(0f, -1f, 0f, 0f, 2.60f, 0f)
+        val cp0 = WorldPoint3(0f, 2.60f, 0f)
+        val cp1 = WorldPoint3(2.0f, 2.60f, 0f)
+        val cp2 = WorldPoint3(2.0f, 2.60f, -1.5f)
+        val initialCeil = ArMeasurementGeometry.initialGridCorners(cp0, cp1, cp2, ceiling)
+        val pinnedCeil = PinnedGridFrame.fromInitialCorners(cp0, initialCeil, ceiling)!!
+        val ceilAfterDrag = pinnedCeil.moveCorner(cp0, 1, WorldPoint3(2.4f, 2.45f, 0f))
+        ceilAfterDrag.forEach { corner ->
+            assertEquals(2.60f, corner.y, 1e-4f)
+        }
+        assertEquals(2.4f, ceilAfterDrag[1].x, 1e-4f)
+        assertEquals(initialCeil[0].x, ceilAfterDrag[0].x, 1e-4f)
+        assertEquals(initialCeil[2].x, ceilAfterDrag[2].x, 1e-4f)
+        assertEquals(initialCeil[3].x, ceilAfterDrag[3].x, 1e-4f)
+    }
 }

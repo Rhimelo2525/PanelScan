@@ -1287,3 +1287,112 @@ class CeilingPlaneStabilizer {
         const val PENDING_TOLERANCE_M = 0.10f
     }
 }
+
+/**
+ * Rigidly pins a completed 4-corner measurement grid (Wall or Ceiling) to a single anchor origin
+ * (`anchorPosition`) on its locked surface plane so moving the camera never shifts, shears, or
+ * rotates the grid, while each of the 4 corners can still be dragged independently on that plane.
+ */
+class PinnedGridFrame(
+    val surfaceNormal: WorldPoint3,
+    val uAxis: WorldPoint3,
+    val vAxis: WorldPoint3,
+    initialCornersUV: List<Pair<Float, Float>>
+) {
+    private val cornersUV: MutableList<Pair<Float, Float>> = initialCornersUV.toMutableList()
+
+    /** Returns the locked plane centered at the live master [anchorPosition]. */
+    fun planeAt(anchorPosition: WorldPoint3): PlaneSignature = PlaneSignature(
+        normalX = surfaceNormal.x,
+        normalY = surfaceNormal.y,
+        normalZ = surfaceNormal.z,
+        centerX = anchorPosition.x,
+        centerY = anchorPosition.y,
+        centerZ = anchorPosition.z
+    )
+
+    /** Reconstructs all 4 world-space corners rigidly from the live master [anchorPosition]. */
+    fun cornersAt(anchorPosition: WorldPoint3): List<WorldPoint3> = cornersUV.map { (u, v) ->
+        WorldPoint3(
+            x = anchorPosition.x + uAxis.x * u + vAxis.x * v,
+            y = anchorPosition.y + uAxis.y * u + vAxis.y * v,
+            z = anchorPosition.z + uAxis.z * u + vAxis.z * v
+        )
+    }
+
+    /** Moves ONLY corner [cornerIndex] (`0..3`) to [targetWorld] on the locked plane, leaving the other 3 fixed. */
+    fun moveCorner(
+        anchorPosition: WorldPoint3,
+        cornerIndex: Int,
+        targetWorld: WorldPoint3
+    ): List<WorldPoint3> {
+        val current = cornersAt(anchorPosition)
+        if (cornerIndex !in 0..3 || current.size < 4) return current
+        val plane = planeAt(anchorPosition)
+        val updated = ArMeasurementGeometry.moveGridCornerOnPlane(
+            corners = current,
+            cornerIndex = cornerIndex,
+            targetPoint = targetWorld,
+            plane = plane
+        )
+        val moved = updated[cornerIndex]
+        val dx = moved.x - anchorPosition.x
+        val dy = moved.y - anchorPosition.y
+        val dz = moved.z - anchorPosition.z
+        val u = dx * uAxis.x + dy * uAxis.y + dz * uAxis.z
+        val v = dx * vAxis.x + dy * vAxis.y + dz * vAxis.z
+        cornersUV[cornerIndex] = u to v
+        return cornersAt(anchorPosition)
+    }
+
+    companion object {
+        /** Builds a [PinnedGridFrame] from the 4 initial world corners `[bl, br, tr, tl]` and master [anchorPosition]. */
+        fun fromInitialCorners(
+            anchorPosition: WorldPoint3,
+            corners: List<WorldPoint3>,
+            surface: PlaneSignature
+        ): PinnedGridFrame? {
+            if (corners.size < 4) return null
+            val isWall = abs(surface.normalY) < 0.5f
+            val lockedPlane = if (isWall) {
+                ArMeasurementGeometry.verticalWallPlane(surface, anchorPoint = anchorPosition)
+            } else {
+                ArMeasurementGeometry.horizontalCeilingPlane(surface, anchorPoint = anchorPosition)
+            }
+            val normal = WorldPoint3(lockedPlane.normalX, lockedPlane.normalY, lockedPlane.normalZ)
+            val uAxis: WorldPoint3
+            val vAxis: WorldPoint3
+            if (isWall) {
+                uAxis = ArMeasurementGeometry.wallHorizontalAxis(lockedPlane)
+                vAxis = WorldPoint3(0f, 1f, 0f)
+            } else {
+                val c0 = corners[0]
+                val c1 = corners[1]
+                val c3 = corners[3]
+                val rawUx = c1.x - c0.x
+                val rawUz = c1.z - c0.z
+                val uLen = sqrt(rawUx * rawUx + rawUz * rawUz)
+                uAxis = if (uLen > 1e-5f) WorldPoint3(rawUx / uLen, 0f, rawUz / uLen) else WorldPoint3(1f, 0f, 0f)
+                var vx = -uAxis.z
+                var vz = uAxis.x
+                val rawVx = c3.x - c0.x
+                val rawVz = c3.z - c0.z
+                if (vx * rawVx + vz * rawVz < 0f) {
+                    vx = -vx
+                    vz = -vz
+                }
+                vAxis = WorldPoint3(vx, 0f, vz)
+            }
+            val uv = corners.map { corner ->
+                val proj = ArMeasurementGeometry.projectOntoPlane(corner, lockedPlane)
+                val dx = proj.x - anchorPosition.x
+                val dy = proj.y - anchorPosition.y
+                val dz = proj.z - anchorPosition.z
+                val u = dx * uAxis.x + dy * uAxis.y + dz * uAxis.z
+                val v = dx * vAxis.x + dy * vAxis.y + dz * vAxis.z
+                u to v
+            }
+            return PinnedGridFrame(normal, uAxis, vAxis, uv)
+        }
+    }
+}

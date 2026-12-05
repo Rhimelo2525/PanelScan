@@ -6,8 +6,8 @@ import kotlin.math.ceil
 
 object EstimationLogic {
 
-    /** Waste allowances offered on the estimation result; 10% is the trade default. */
-    val WASTE_OPTIONS = listOf(0, 5, 10, 15)
+    /** Waste allowances offered on the estimation result: None (0%), 10% (×1.10), and 15% (×1.15). */
+    val WASTE_OPTIONS = listOf(0, 10, 15)
     const val DEFAULT_WASTE_PERCENT = 10
 
     /** Standard ceiling panel dimensions (25 cm × 290 cm) used if a product record is missing dimensions. */
