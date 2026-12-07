@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react"
 import { Minus, Plus } from "lucide-react"
 import { toast } from "sonner"
 
@@ -23,8 +24,13 @@ export function QuantityControl({
   productName,
   onMaxReached,
 }: QuantityControlProps) {
+  const [draft, setDraft] = useState(String(value))
   const canDecrease = !disabled && value > min
   const isAtMax = max !== undefined && value >= max
+
+  useEffect(() => {
+    setDraft(String(value))
+  }, [value])
 
   function handleDecrease() {
     if (!canDecrease) return
@@ -42,6 +48,37 @@ export function QuantityControl({
     onChange(value + 1)
   }
 
+  function commitDraft() {
+    if (disabled) {
+      setDraft(String(value))
+      return
+    }
+    const trimmed = draft.trim()
+    if (trimmed === "") {
+      setDraft(String(value))
+      return
+    }
+    const parsed = Number.parseInt(trimmed, 10)
+    if (Number.isNaN(parsed)) {
+      setDraft(String(value))
+      return
+    }
+
+    let nextValue = parsed
+    if (max !== undefined && nextValue > max) {
+      nextValue = Math.max(min, max)
+      toast.warning("Maximum available stock reached.")
+      onMaxReached?.()
+    } else if (nextValue < min) {
+      nextValue = min
+    }
+
+    setDraft(String(nextValue))
+    if (nextValue !== value) {
+      onChange(nextValue)
+    }
+  }
+
   return (
     <div className="inline-flex items-center rounded-lg border border-border bg-background" aria-label={`Quantity for ${productName}`}>
       <Button
@@ -55,9 +92,35 @@ export function QuantityControl({
       >
         <Minus aria-hidden="true" />
       </Button>
-      <span className="min-w-10 px-1 text-center text-sm font-semibold tabular-nums" aria-live="polite" aria-label={`Quantity ${value}`}>
-        <span key={value} className="motion-fade inline-block">{value}</span>
-      </span>
+      <input
+        type="text"
+        inputMode="numeric"
+        pattern="[0-9]*"
+        aria-label={`${productName} quantity`}
+        disabled={disabled}
+        value={draft}
+        onFocus={(event) => event.currentTarget.select()}
+        onChange={(event) => {
+          const digitsOnly = event.target.value.replace(/\D/g, "")
+          setDraft(digitsOnly)
+        }}
+        onBlur={commitDraft}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") {
+            event.preventDefault()
+            commitDraft()
+            event.currentTarget.blur()
+          } else if (event.key === "Escape") {
+            event.preventDefault()
+            setDraft(String(value))
+            event.currentTarget.blur()
+          }
+        }}
+        className={cn(
+          "w-12 min-w-10 bg-transparent px-1 py-1 text-center text-sm font-semibold tabular-nums text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm",
+          disabled && "cursor-not-allowed opacity-50"
+        )}
+      />
       <Button
         type="button"
         variant="ghost"

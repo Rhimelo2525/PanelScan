@@ -9,10 +9,17 @@
  * response. (Customer notifications that must be atomic with the action
  * itself still go through createNotification() inside the transaction.)
  */
-import { NotificationType, Prisma, UserRole } from '@prisma/client';
+import { NotificationType, OrderStatus, Prisma, UserRole } from '@prisma/client';
 
 import { prisma } from '../../config/database';
-import { STOCK_CRITICAL_THRESHOLD, STOCK_LOW_THRESHOLD, getStockTier } from '../inventory/inventory.constants';
+import {
+  MONTHLY_DEMAND_WINDOW_DAYS,
+  STOCK_CRITICAL_THRESHOLD,
+  STOCK_LOW_THRESHOLD,
+  WEEKLY_DEMAND_WINDOW_DAYS,
+  computeSupplierRestockRecommendation,
+  getStockTier,
+} from '../inventory/inventory.constants';
 import type { StockTier } from '../inventory/inventory.constants';
 import { createNotification } from './notification.service';
 import type { CreateNotificationParams } from './notification.types';
@@ -128,6 +135,10 @@ export interface StockChange {
   productId: string;
   /** Previous on-hand quantity before the change, or null when a brand-new inventory record is created. */
   previousQuantity: number | null;
+  /** Previous reserve stock before the change (optional, used for reserve depletion checks). */
+  previousReservedQty?: number | null;
+  /** Units automatically transferred from Reserve Stock into On-hand stock when hitting the reorder threshold. */
+  transferredFromReserve?: number;
 }
 
 /**
@@ -138,9 +149,15 @@ export interface StockChange {
  *  - Crosses into Low Stock (31–50, <= 50) from In Stock (51+): Low Stock Warning
  *  - Crosses into Critical Stock (<= 30) from In Stock (51+) or Low Stock (31–50): Urgent Critical Stock Alert
  *  - Stays within the same tier (e.g., 45 -> 40 in Low Stock, or 25 -> 20 in Critical Stock): suppressed to avoid duplicate spam alerts
+ *  - Auto-restock transfers Reserve Stock to On-hand upon hitting the reorder threshold and empties Reserve Stock to 0: Reserve Stock Depleted alert to MODERATOR and OWNER
  *  - Crosses from 0 to > 0: "Back in stock" to customers who have it in their cart
  */
-export const notifyStockLevelChange = async ({ productId, previousQuantity }: StockChange): Promise<void> => {
+export const notifyStockLevelChange = async ({
+  productId,
+  previousQuantity,
+  previousReservedQty,
+  transferredFromReserve = 0,
+}: StockChange): Promise<void> => {
   try {
     const inventory = await prisma.inventory.findUnique({
       where: { productId },
@@ -148,7 +165,7 @@ export const notifyStockLevelChange = async ({ productId, previousQuantity }: St
     });
     if (!inventory || inventory.product.deletedAt) return;
 
-    const { quantity, reorderLevel, product } = inventory;
+    const { quantity, reservedQty, reorderLevel, product } = inventory;
     const currentTier: StockTier = getStockTier(quantity);
     const previousTier: StockTier =
       previousQuantity === null || previousQuantity === undefined ? 'IN_STOCK' : getStockTier(previousQuantity);
@@ -197,6 +214,60 @@ export const notifyStockLevelChange = async ({ productId, previousQuantity }: St
           tier: 'LOW_STOCK',
           threshold: STOCK_LOW_THRESHOLD,
           event: 'LOW_STOCK',
+        },
+      });
+    }
+
+    if (
+      transferredFromReserve > 0 &&
+      reservedQty <= 0 &&
+      (previousReservedQty === undefined || previousReservedQty === null || previousReservedQty > 0)
+    ) {
+      const now = Date.now();
+      const weeklyCutoff = new Date(now - WEEKLY_DEMAND_WINDOW_DAYS * 24 * 60 * 60 * 1000);
+      const monthlyCutoff = new Date(now - MONTHLY_DEMAND_WINDOW_DAYS * 24 * 60 * 60 * 1000);
+      const [weeklyAgg, monthlyAgg] = await Promise.all([
+        prisma.orderItem.aggregate({
+          _sum: { quantity: true },
+          where: {
+            productId,
+            order: { status: { not: OrderStatus.CANCELLED }, createdAt: { gte: weeklyCutoff } },
+          },
+        }),
+        prisma.orderItem.aggregate({
+          _sum: { quantity: true },
+          where: {
+            productId,
+            order: { status: { not: OrderStatus.CANCELLED }, createdAt: { gte: monthlyCutoff } },
+          },
+        }),
+      ]);
+      const recommendation = computeSupplierRestockRecommendation({
+        weeklySalesQty: weeklyAgg._sum.quantity ?? 0,
+        monthlySalesQty: monthlyAgg._sum.quantity ?? 0,
+        reorderLevel,
+      });
+      const basisSummary =
+        recommendation.monthlySalesQty > 0 || recommendation.weeklySalesQty > 0
+          ? `based on ${recommendation.weeklySalesQty} unit(s) sold in the last ${WEEKLY_DEMAND_WINDOW_DAYS} days and ${recommendation.monthlySalesQty} unit(s) in the last ${MONTHLY_DEMAND_WINDOW_DAYS} days, incl. 20% buffer`
+          : 'standard minimum reserve batch; no recent sales recorded yet';
+
+      await notifyStaff({
+        type: NotificationType.SYSTEM,
+        roles: [UserRole.MODERATOR, UserRole.OWNER],
+        title: 'Reserve Stock Depleted',
+        message: `${product.name} (${product.sku}) reached its reorder threshold and transferred ${transferredFromReserve} unit(s) from Reserve Stock to On-hand (now ${quantity} on hand, 0 reserve left). Supplier order recommendation: order ${recommendation.recommendedOrderQty} unit(s) (${basisSummary}).`,
+        metadata: {
+          productId,
+          quantity,
+          reservedQty,
+          transferredFromReserve,
+          reorderLevel,
+          recommendedSupplierOrderQty: recommendation.recommendedOrderQty,
+          weeklySalesQty: recommendation.weeklySalesQty,
+          monthlySalesQty: recommendation.monthlySalesQty,
+          projectedMonthlyDemand: recommendation.projectedMonthlyDemand,
+          event: 'RESERVE_STOCK_DEPLETED',
         },
       });
     }

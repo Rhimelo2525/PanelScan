@@ -230,11 +230,25 @@ export class RequestService {
       const { payload } = parseDescription(request.description);
       if (payload) {
         const stockProductId = payload.action === 'ADJUST_STOCK' ? payload.productId : payload.action === 'ADD_INVENTORY' ? payload.productData?.productId : undefined;
+        let previousQuantity: number | null = null;
+        let previousReservedQty: number | null = null;
         if (stockProductId) {
-          const before = await tx.inventory.findUnique({ where: { productId: stockProductId }, select: { quantity: true } });
-          stockChange = { productId: stockProductId, previousQuantity: before?.quantity ?? null };
+          const before = await tx.inventory.findUnique({
+            where: { productId: stockProductId },
+            select: { quantity: true, reservedQty: true },
+          });
+          previousQuantity = before?.quantity ?? null;
+          previousReservedQty = before?.reservedQty ?? null;
         }
-        await this.applyApprovedChange(tx, payload);
+        const transferredFromReserve = await this.applyApprovedChange(tx, payload);
+        if (stockProductId) {
+          stockChange = {
+            productId: stockProductId,
+            previousQuantity,
+            previousReservedQty,
+            transferredFromReserve,
+          };
+        }
       }
 
       const updated = await tx.request.update({
@@ -349,7 +363,7 @@ export class RequestService {
     await prisma.request.delete({ where: { id: requestId } });
   }
 
-  private async applyApprovedChange(tx: Prisma.TransactionClient, payload: ChangeRequestPayload): Promise<void> {
+  private async applyApprovedChange(tx: Prisma.TransactionClient, payload: ChangeRequestPayload): Promise<number> {
     if (payload.action === 'ADD_PRODUCT' && payload.productData) {
       const data = payload.productData;
       assertDimensionDigits(data);
@@ -543,6 +557,7 @@ export class RequestService {
           lastRestockedAt: shouldUpdateRestockTime ? new Date() : undefined,
         },
       });
+      return auto.transferredFromReserve;
     } else if (payload.action === 'ADD_INVENTORY' && payload.productData) {
       const { productId, quantity, reorderLevel, reservedQty, reserveStock, warehouseLocation } = payload.productData;
       const initialReorder = reorderLevel !== undefined && reorderLevel !== null ? Number(reorderLevel) : DEFAULT_REORDER_LEVEL;
@@ -572,11 +587,13 @@ export class RequestService {
           lastRestockedAt: new Date(),
         },
       });
+      return auto.transferredFromReserve;
     } else if (payload.action === 'DELETE_INVENTORY' && payload.productId) {
       await tx.inventory.deleteMany({
         where: { productId: payload.productId },
       });
     }
+    return 0;
   }
 
   private async notifyOwners(

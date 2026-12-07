@@ -190,7 +190,12 @@ export class InventoryService {
       },
       include: inventoryInclude,
     });
-    await notifyStockLevelChange({ productId: item.productId, previousQuantity: item.quantity });
+    await notifyStockLevelChange({
+      productId: item.productId,
+      previousQuantity: item.quantity,
+      previousReservedQty: item.reservedQty,
+      transferredFromReserve: auto.transferredFromReserve,
+    });
     return updated;
   }
 
@@ -332,7 +337,12 @@ export class InventoryService {
       },
       include: inventoryInclude,
     });
-    await notifyStockLevelChange({ productId, previousQuantity: null });
+    await notifyStockLevelChange({
+      productId,
+      previousQuantity: null,
+      previousReservedQty: reservedQty,
+      transferredFromReserve: auto.transferredFromReserve,
+    });
     return created;
   }
 
@@ -343,7 +353,7 @@ export class InventoryService {
   ): Promise<InventoryWithProduct> {
     const sales = await getProductSalesMap();
     const isWeeklyInDemand = sales.weeklyInDemandProductIds.has(productId);
-    const { updated, previousQuantity } = await prisma.$transaction(async (tx) => {
+    const { updated, previousQuantity, previousReservedQty, transferredFromReserve } = await prisma.$transaction(async (tx) => {
       const inventory = await tx.inventory.findUnique({ where: { productId } });
       if (!inventory) {
         throw new AppError('Inventory record not found for this product.', 404);
@@ -351,9 +361,10 @@ export class InventoryService {
 
       const baseReorderLevel = options?.reorderLevel ?? inventory.reorderLevel;
       const effectiveReorderLevel = computeEffectiveReorderLevel(baseReorderLevel, isWeeklyInDemand);
+      const inputReservedQty = options?.reservedQty ?? inventory.reservedQty;
       const auto = computeAutoRestock({
         quantity: targetQuantity,
-        reservedQty: options?.reservedQty ?? inventory.reservedQty,
+        reservedQty: inputReservedQty,
         reorderLevel: effectiveReorderLevel,
       });
 
@@ -367,9 +378,14 @@ export class InventoryService {
         },
         include: inventoryInclude,
       });
-      return { updated: next, previousQuantity: inventory.quantity };
+      return {
+        updated: next,
+        previousQuantity: inventory.quantity,
+        previousReservedQty: inputReservedQty,
+        transferredFromReserve: auto.transferredFromReserve,
+      };
     });
-    await notifyStockLevelChange({ productId, previousQuantity });
+    await notifyStockLevelChange({ productId, previousQuantity, previousReservedQty, transferredFromReserve });
     return attachSalesAndDemandToInventory(updated, sales);
   }
 
@@ -389,6 +405,8 @@ export class InventoryService {
     const sales = await getProductSalesMap();
     const isWeeklyInDemand = sales.weeklyInDemandProductIds.has(productId);
     let previousQuantity = 0;
+    let previousReservedQty = 0;
+    let transferredFromReserve = 0;
     const updated = await prisma.$transaction(async (tx) => {
       const product = await tx.product.findFirst({ where: { id: productId, deletedAt: null } });
       if (!product) {
@@ -397,14 +415,16 @@ export class InventoryService {
 
       const existing = await tx.inventory.findUnique({ where: { productId } });
       previousQuantity = existing?.quantity ?? 0;
+      previousReservedQty = options?.reservedQty ?? existing?.reservedQty ?? 0;
 
       const baseReorderLevel = options?.reorderLevel ?? existing?.reorderLevel ?? DEFAULT_REORDER_LEVEL;
       const effectiveReorderLevel = computeEffectiveReorderLevel(baseReorderLevel, isWeeklyInDemand);
       const auto = computeAutoRestock({
         quantity: previousQuantity + quantity,
-        reservedQty: options?.reservedQty ?? existing?.reservedQty ?? 0,
+        reservedQty: previousReservedQty,
         reorderLevel: effectiveReorderLevel,
       });
+      transferredFromReserve = auto.transferredFromReserve;
 
       return tx.inventory.upsert({
         where: { productId },
@@ -425,7 +445,7 @@ export class InventoryService {
         include: inventoryInclude,
       });
     });
-    await notifyStockLevelChange({ productId, previousQuantity });
+    await notifyStockLevelChange({ productId, previousQuantity, previousReservedQty, transferredFromReserve });
     return attachSalesAndDemandToInventory(updated, sales);
   }
 
@@ -437,6 +457,8 @@ export class InventoryService {
     const sales = await getProductSalesMap();
     const isWeeklyInDemand = sales.weeklyInDemandProductIds.has(productId);
     let previousQuantity = 0;
+    let previousReservedQty = 0;
+    let transferredFromReserve = 0;
     const updated = await prisma.$transaction(async (tx) => {
       const inventory = await tx.inventory.findUnique({ where: { productId } });
       if (!inventory) {
@@ -447,13 +469,15 @@ export class InventoryService {
       }
 
       previousQuantity = inventory.quantity;
+      previousReservedQty = options?.reservedQty ?? inventory.reservedQty;
       const baseReorderLevel = options?.reorderLevel ?? inventory.reorderLevel;
       const effectiveReorderLevel = computeEffectiveReorderLevel(baseReorderLevel, isWeeklyInDemand);
       const auto = computeAutoRestock({
         quantity: inventory.quantity - quantity,
-        reservedQty: options?.reservedQty ?? inventory.reservedQty,
+        reservedQty: previousReservedQty,
         reorderLevel: effectiveReorderLevel,
       });
+      transferredFromReserve = auto.transferredFromReserve;
 
       return tx.inventory.update({
         where: { productId },
@@ -466,7 +490,7 @@ export class InventoryService {
         include: inventoryInclude,
       });
     });
-    await notifyStockLevelChange({ productId, previousQuantity });
+    await notifyStockLevelChange({ productId, previousQuantity, previousReservedQty, transferredFromReserve });
     return attachSalesAndDemandToInventory(updated, sales);
   }
 

@@ -277,7 +277,12 @@ export class OrderService {
             lastRestockedAt: auto.restocked ? new Date() : undefined,
           },
         });
-        stockChanges.push({ productId: item.productId, previousQuantity: current.quantity });
+        stockChanges.push({
+          productId: item.productId,
+          previousQuantity: current.quantity,
+          previousReservedQty: current.reservedQty,
+          transferredFromReserve: auto.transferredFromReserve,
+        });
       }
 
       if (cartIdForDeletion && cartItemIdsToDelete.length > 0) {

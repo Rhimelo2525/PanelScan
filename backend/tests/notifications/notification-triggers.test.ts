@@ -160,6 +160,48 @@ describe('Notification triggers', () => {
       await applyViaApprovedRequest('add', 10);
       expect(await titlesFor(shopper.user.id)).toContain('Back in stock');
     });
+
+    it('alerts moderators and the owner when reorder-threshold auto-restock depletes reserve stock to 0', async () => {
+      const customer = await createCustomer();
+      const moderator = await createModerator();
+      const owner = await createOwner();
+      const product = await createTestProduct({
+        name: 'Reserve Test Panel',
+        withInventory: true,
+        quantity: 30,
+        reservedQty: 50,
+        reorderLevel: 15,
+      });
+      const cart = await createTestCart(customer.user.id);
+
+      // Ordering 20 units drops on-hand to 10 (<= reorder threshold), transferring all 50 reserve units to on-hand (60 on-hand, 0 reserve).
+      await addCartItem(cart.id, product.id, 20);
+      const orderRes = await request(app)
+        .post('/api/orders')
+        .set('Authorization', `Bearer ${customer.token}`)
+        .send({ shippingAddress: VALID_ADDRESS });
+      expect(orderRes.status).toBe(201);
+
+      const updatedInv = await prisma.inventory.findUnique({ where: { productId: product.id } });
+      expect(updatedInv?.quantity).toBe(60);
+      expect(updatedInv?.reservedQty).toBe(0);
+
+      for (const staff of [moderator, owner]) {
+        const reserveAlerts = await prisma.notification.findMany({
+          where: { userId: staff.user.id, title: 'Reserve Stock Depleted' },
+        });
+        expect(reserveAlerts).toHaveLength(1);
+        expect(reserveAlerts[0]?.message).toContain(product.name);
+        expect(reserveAlerts[0]?.message).toContain('50');
+        // 20 sold in last 7 days -> ceil(20/7 * 30) = 86 projected monthly * 1.2 = 104 -> rounded up to 110 units.
+        expect(reserveAlerts[0]?.message).toContain('order 110 unit(s)');
+        const meta = reserveAlerts[0]?.metadata as Record<string, unknown> | null;
+        expect(meta?.recommendedSupplierOrderQty).toBe(110);
+        expect(meta?.weeklySalesQty).toBe(20);
+        expect(meta?.monthlySalesQty).toBe(20);
+      }
+      expect(await titlesFor(customer.user.id)).not.toContain('Reserve Stock Depleted');
+    });
   });
 
   describe('support chat', () => {
